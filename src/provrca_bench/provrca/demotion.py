@@ -146,7 +146,10 @@ def build_view(task_view: Path, out_root: Path, *, drop_spans: np.ndarray, drop_
             elif src_case is not None:
                 shutil.copyfile(tmp / src_case, out / name)
             else:                                   # metrics, metrics_raw: never filtered
-                os.link(task_view / name, out / name)
+                try:
+                    os.link(task_view / name, out / name)
+                except OSError:                     # the arm user may not hard-link files it does
+                    os.symlink((task_view / name).resolve(), out / name)   # not own (P4)
     (out / ".complete").write_text("")
     return out
 
