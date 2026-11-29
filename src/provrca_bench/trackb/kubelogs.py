@@ -16,6 +16,7 @@ The body is read only for the message, level and request path (``severity``/``le
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -32,6 +33,26 @@ def deployment_of(pod: dict) -> str | None:
 
 def stream_name(deployment: str, container: str) -> str:
     return "redis" if (deployment, container) == ("redis-cart", "redis") else deployment
+
+
+# ``kubectl logs --timestamps`` prefix. A non-blank line without it is not the container's output but
+# an error of the log stream itself (e.g. kubelet's "failed to create fsnotify watcher: too many open
+# files", which ends the follow): it is never parsed as a record (restart capture, 29 Nov 2026).
+TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z ")
+
+
+def is_stream_error(raw: str) -> bool:
+    return bool(raw.strip()) and not TS_RE.match(raw)
+
+
+def stream_errors(raw_dir: str | Path) -> dict:
+    """{stream file: {"count", "examples"}} over every raw stream; {} when the capture is clean."""
+    out = {}
+    for path in sorted((Path(raw_dir) / "logs").glob("*.log")):
+        bad = [r.rstrip("\n") for r in open(path, errors="replace") if is_stream_error(r)]
+        if bad:
+            out[path.name] = {"count": len(bad), "examples": sorted(set(bad))[:3]}
+    return out
 
 
 def parse_line(raw: str) -> tuple[str, str]:
@@ -67,7 +88,7 @@ def convert(raw_dir: str | Path, out: str | Path) -> dict:
             name = stream_name(dep, container)
             n = 0
             for raw in open(path, errors="replace"):
-                if not raw.strip():
+                if not raw.strip() or is_stream_error(raw):
                     continue
                 ts, msg = parse_line(raw)
                 rec = {"timestamp": ts, "container": name, "k8s_pod": pod,
@@ -79,4 +100,7 @@ def convert(raw_dir: str | Path, out: str | Path) -> dict:
 
 
 if __name__ == "__main__":
-    print(json.dumps(convert(sys.argv[1], sys.argv[2])))
+    if sys.argv[1] == "--stream-errors":
+        print(json.dumps(stream_errors(sys.argv[2]), indent=1))
+    else:
+        print(json.dumps(convert(sys.argv[1], sys.argv[2])))

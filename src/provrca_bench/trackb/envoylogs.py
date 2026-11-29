@@ -22,7 +22,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from provrca_bench.trackb.kubelogs import deployment_of, parse_line
+from provrca_bench.trackb.kubelogs import deployment_of, is_stream_error, parse_line
 
 PROXY_CONTAINER = "istio-proxy"
 
@@ -58,7 +58,7 @@ def convert(raw_dir: str | Path, out: str | Path) -> dict:
                 unknown_pods.append(pod)
                 dep = ""
             for raw in open(path, errors="replace"):
-                if not raw.strip():
+                if not raw.strip() or is_stream_error(raw):
                     continue
                 ts, msg = parse_line(raw)
                 rec = {"time": ts, "pod": pod, "workload": dep, **parse_message(msg)}

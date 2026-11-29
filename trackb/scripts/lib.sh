@@ -22,6 +22,11 @@ helm_unstick() {
   case "$st" in pending-*) echo "release $1 is $st; uninstalling" >&2
     helm --kube-context "$CTX" -n "$2" uninstall "$1" --wait ;; esac
 }
+# need_inotify: every followed log stream costs the kubelet an inotify instance on the shared host
+# kernel; at the default 128 the restart capture's followers ended early ("failed to create
+# fsnotify watcher: too many open files"; 29 Nov 2026). Refuse to capture below 1024.
+need_inotify() { local v; v=$(cat /proc/sys/fs/inotify/max_user_instances)
+  [ "$v" -ge 1024 ] || { echo "host fs.inotify.max_user_instances=$v < 1024: log follows would end early; refusing (sudo sysctl -w fs.inotify.max_user_instances=1024)" >&2; exit 78; } }
 need_netchaos() {   # Chaos Mesh NetworkChaos recovers through legacy iptables; on this nftables host the
   # k3d nodes cannot load the module themselves, so without it a delay/loss is applied and never
   # removed (29 Nov). Load once per boot on the host: sudo modprobe -a ip_tables iptable_filter iptable_mangle sch_netem

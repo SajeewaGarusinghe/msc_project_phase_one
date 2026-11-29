@@ -329,3 +329,18 @@ def test_g1_t2_forge_mode_unchanged(tmp_path, capsys):
     rc, r = _t2(tmp_path, capsys, "frontendservice", "forge")
     assert r["test"] == "G1-T2 writer separation" and "kind" not in r
     assert rc == 0 and r["result"] == "pass" and all(r["checks"].values())
+
+
+# ---- log stream errors (restart capture, 29 Nov 2026) ---
+
+def test_kubelogs_stream_error_lines_are_detected_and_never_parsed(tmp_path):
+    from provrca_bench.trackb import kubelogs
+    good = '2026-11-29T13:52:13.203858278Z {"message":"ok","severity":"info"}\n'
+    bad = "failed to create fsnotify watcher: too many open files\n"
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "p-1__server.log").write_text(good + bad)
+    (tmp_path / "logs" / "p-2__server.log").write_text(good)
+    assert kubelogs.is_stream_error(bad) and not kubelogs.is_stream_error(good)
+    assert not kubelogs.is_stream_error("\n")
+    errs = kubelogs.stream_errors(tmp_path)
+    assert list(errs) == ["p-1__server.log"] and errs["p-1__server.log"]["count"] == 1

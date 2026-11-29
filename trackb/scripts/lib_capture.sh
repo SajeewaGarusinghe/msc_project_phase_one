@@ -43,6 +43,7 @@ PY
 
 run_capture() {
   cluster_lock
+  need_inotify
   PRE=${PRE:-720}; POST=${POST:-720}
   RAW=${RAW:-$OUT/capture-$(date -u +%Y%m%dT%H%M%SZ)}; mkdir -p "$RAW/logs"
   log "removing attacker-pod / probes so the capture is clean"

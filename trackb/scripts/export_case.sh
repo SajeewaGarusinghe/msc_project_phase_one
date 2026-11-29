@@ -35,6 +35,8 @@ log "traces"
 "$CONVERT" traces "$RAW/otlp-traces.jsonl" --out "$CASE"
 log "logs"
 "$PY" -m provrca_bench.trackb.kubelogs "$RAW" "$RAW/logs.jsonl" > "$RAW/kubelogs.json"
+# stream errors (a follow that ended early) make the case incomplete: check_case fails on them
+"$PY" -m provrca_bench.trackb.kubelogs --stream-errors "$RAW" > "$CASE/log_stream_errors.json"
 "$CONVERT" logs "$RAW/logs.jsonl" --field timestamp=timestamp --field container=container \
   --field message=message --field level=level --field req_path=req_path --out "$CASE"
 log "istio-proxy streams -> a separate artefact (never logs.csv; increment 5, G2 / K20)"

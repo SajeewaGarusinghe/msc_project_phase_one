@@ -141,6 +141,11 @@ def check(case_dir) -> dict:
     res["logs"] = {"by_container": lg.container_name.value_counts().to_dict(),
                    "time_range": [int(lg.time.min()), int(lg.time.max())]}
 
+    se = case / "log_stream_errors.json"       # absent on cases exported before 29 Nov 13:30
+    if se.exists():
+        errs = json.loads(se.read_text())
+        res["log_stream_errors"] = errs
+        ck["log_streams_complete_no_stream_errors"] = not errs
     m = pd.read_csv(case / "metrics.csv", usecols=["time"])
     s = pd.read_csv(case / "simple_metrics.csv")
     res["metrics_time_range"] = [int(m.time.min()), int(m.time.max())]
