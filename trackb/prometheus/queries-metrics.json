@@ -146,5 +146,57 @@
  "istio-bytes-99": {
   "query": "histogram_quantile(0.99, sum by (svc, le) (label_replace(rate(istio_request_bytes_bucket{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\"}[1m]), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))) / 1000",
   "label": "svc"
+ },
+ "node-cpu-seconds-total": {
+  "query": "sum by (svc) (label_replace(rate(node_cpu_seconds_total{job=\"node-exporter\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\")) * 100",
+  "label": "svc"
+ },
+ "node-memory-active-bytes": {
+  "query": "sum by (svc) (label_replace(rate(node_memory_Active_bytes{job=\"node-exporter\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "node-memory-inactive-bytes": {
+  "query": "sum by (svc) (label_replace(rate(node_memory_Inactive_bytes{job=\"node-exporter\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "node-disk-reads-completed-total": {
+  "query": "sum by (svc) (label_replace(rate(node_disk_reads_completed_total{job=\"node-exporter\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "node-disk-writes-completed-total": {
+  "query": "sum by (svc) (label_replace(rate(node_disk_writes_completed_total{job=\"node-exporter\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "node-disk-read-bytes-total": {
+  "query": "sum by (svc) (label_replace(rate(node_disk_read_bytes_total{job=\"node-exporter\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "node-disk-written-bytes-total": {
+  "query": "sum by (svc) (label_replace(rate(node_disk_written_bytes_total{job=\"node-exporter\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "node-network-receive-packets-total": {
+  "query": "sum by (svc) (label_replace(rate(node_network_receive_packets_total{job=\"node-exporter\",device!=\"lo\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "node-network-transmit-packets-total": {
+  "query": "sum by (svc) (label_replace(rate(node_network_transmit_packets_total{job=\"node-exporter\",device!=\"lo\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "node-network-receive-errs-total": {
+  "query": "sum by (svc) (label_replace(rate(node_network_receive_errs_total{job=\"node-exporter\",device!=\"lo\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "node-network-transmit-errs-total": {
+  "query": "sum by (svc) (label_replace(rate(node_network_transmit_errs_total{job=\"node-exporter\",device!=\"lo\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "node-network-receive-drop-total": {
+  "query": "sum by (svc) (label_replace(rate(node_network_receive_drop_total{job=\"node-exporter\",device!=\"lo\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "node-network-transmit-drop-total": {
+  "query": "sum by (svc) (label_replace(rate(node_network_transmit_drop_total{job=\"node-exporter\",device!=\"lo\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "label": "svc"
  }
 }

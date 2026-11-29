@@ -1,0 +1,18 @@
+# Increment 5 chaos template; scripts/smoke_chaos.sh fills __NAME__, __TARGET__ (app label), __DURATION__.
+# NetworkChaos on the target pod's egress (tc netem on eth0), limited by `target` to traffic
+# toward pods in namespace ob (an ipset of their IPs). The collector (observability, :4317) is not
+# in that set, so the target's own spans are neither delayed nor dropped (review change 6); DNS
+# and Prometheus scrapes are not affected either.
+apiVersion: chaos-mesh.org/v1alpha1
+kind: NetworkChaos
+metadata: {name: __NAME__, namespace: ob}
+spec:
+  mode: all
+  selector: {namespaces: [ob], labelSelectors: {app: __TARGET__}}
+  direction: to
+  target:
+    mode: all
+    selector: {namespaces: [ob]}
+  duration: __DURATION__
+  action: loss
+  loss: {loss: "50", correlation: "0"}

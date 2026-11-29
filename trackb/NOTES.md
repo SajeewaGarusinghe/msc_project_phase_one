@@ -231,3 +231,18 @@ its negative control, smoke attribution, G1-T1, G1-T2, CapEff audit). `pytest
 tests/test_p5_trackb.py`: 21 pass, 1 skipped (the protobuf round-trip needs opentelemetry-proto,
 which is in the test image, not the repo venv). Copies under
 `Msc-project/09-results/p5/2026-11-29-trackb/inc3-4/`.
+
+## Increment 5 (in progress; coordinator notes, 29 Nov)
+
+- **Load raised:** `USERS=48` (decisions log "Track B parity decisions" 1); node-exporter on; the
+  Envoy access log is on (JSON, to istio-proxy stdout), for G2's K20 check, exported separately.
+- **paymentservice OOM:** the first clean-baseline re-capture at the new load had paymentservice
+  OOM-killed at upstream's 128Mi limit (kept as `cases/trackb-ob/clean_baseline_payment_oom/1`,
+  not a clean case). Its memory limit is raised to 256Mi in the overlay, a harness fix, not a
+  fault, disclosed here; RE2-OB's own limits are not published.
+- **Smoke checks (chaos, 3 + 3 min):** cpu pass, mem pass. **disk fail:** k3s's cAdvisor emits
+  no container fs/blkio series for these containers, so a disk fault leaves no container-level
+  disk metric (RE2-OB has `*_diskio` for 4 services). To be decided before the incident grid
+  (increment 7): use node-exporter's disk series, or drop disk from Track B's grid with a
+  disclosed reason. socket, delay and loss (with the K18 round trip) to be re-run.
+- The increment-5 agent was stopped by a usage limit mid-run; the coordinator resumed by hand.

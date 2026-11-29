@@ -11,6 +11,8 @@
 #                         logs: the stream identity)
 #   6. inject_time.txt + rcaeval-convert derive (logts, tracets_*, cluster_info.json)
 #   7. trackb.writer_table and trackb.check_case -> RAW_DIR/writer-table/, RAW_DIR/check_case.json
+#   increment 5: istio-proxy streams -> CASE/istio-proxy-access.jsonl (trackb.envoylogs; not
+#   logs.csv), the gRPC code tally -> RAW_DIR/grpc_codes.json, and a stress capture's stress.json
 . "$(dirname "$0")/lib.sh"
 need_cluster
 RAW=$1; CASE=$2
@@ -35,6 +37,8 @@ log "logs"
 "$PY" -m provrca_bench.trackb.kubelogs "$RAW" "$RAW/logs.jsonl" > "$RAW/kubelogs.json"
 "$CONVERT" logs "$RAW/logs.jsonl" --field timestamp=timestamp --field container=container \
   --field message=message --field level=level --field req_path=req_path --out "$CASE"
+log "istio-proxy streams -> a separate artefact (never logs.csv; increment 5, G2 / K20)"
+"$PY" -m provrca_bench.trackb.envoylogs "$RAW" "$CASE/istio-proxy-access.jsonl" > "$RAW/envoylogs.json"
 log "sender"
 "$PY" -m provrca_bench.trackb.add_sender "$CASE" "$RAW/otlp-traces.jsonl" --logs > "$RAW/add_sender.json"
 cat "$RAW/add_sender.json"
@@ -44,6 +48,10 @@ echo -n "$INJECT" > "$CASE/inject_time.txt"
 log "writer table (B.10 style)"
 "$PY" -m provrca_bench.trackb.writer_table --case "$CASE" --prom-url "http://127.0.0.1:$PORT" \
   --start "$START" --end "$END" --out "$RAW/writer-table" > "$RAW/writer-table.log"
+log "gRPC codes observed (descriptive; no rule verdicts)"
+"$PY" -m provrca_bench.trackb.grpc_codes --otlp "$RAW/otlp-traces.jsonl" --traces "$CASE/traces.csv" \
+  --envoy "$CASE/istio-proxy-access.jsonl" --start "$START" --inject "$INJECT" --end "$END" > "$RAW/grpc_codes.json"
+[ -f "$RAW/stress.json" ] && cp "$RAW/stress.json" "$CASE/stress.json"
 log "check the case loads"
 "$PY" -m provrca_bench.trackb.check_case "$CASE" > "$RAW/check_case.json" || true
 grep '"result"' "$RAW/check_case.json" | tail -1

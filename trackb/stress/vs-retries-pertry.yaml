@@ -1,0 +1,16 @@
+# G2-T1b (c2) retries, second mechanism (review of the stress designs, required change 1): the
+# callee is slowed by the CPU hog, and its route gets a per-try timeout near the p75 of its
+# server-span duration under the hog, with retries on gateway errors. Attempt 1 really runs in
+# the application; the retry replays the same request, so one client span can have two server
+# spans. retryOn = Istio's default set plus gateway-error (which covers the per-try timeout).
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata: {name: stress-retries-pertry, namespace: ob}
+spec:
+  hosts: [__TARGET__]
+  http:
+    - route: [{destination: {host: __TARGET__}}]
+      retries:
+        attempts: 2
+        perTryTimeout: __PTT__
+        retryOn: "connect-failure,refused-stream,unavailable,cancelled,retriable-status-codes,gateway-error"

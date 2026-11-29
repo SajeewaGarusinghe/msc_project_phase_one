@@ -12,3 +12,11 @@ pilot:
 meshConfig:
   enableTracing: false          # Envoy writes no spans: the SDK is the only span writer
   enablePrometheusMerge: false  # required change 4: no app-metrics merge into the Envoy endpoint
+  # increment 5 (G2 review change 5, K20): Envoy access log on (Istio's default is off), JSON, to
+  # the istio-proxy container's stdout. Fields: Istio's default JSON set, plus the gRPC status,
+  # the W3C traceparent (to join a log line to the SDK spans of the same request) and the
+  # upstream attempt count (retries). Exported as a separate artefact, never into logs.csv.
+  accessLogFile: /dev/stdout
+  accessLogEncoding: JSON
+  accessLogFormat: |
+    {"start_time":"%START_TIME%","route_name":"%ROUTE_NAME%","method":"%REQ(:METHOD)%","path":"%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%","protocol":"%PROTOCOL%","response_code":"%RESPONSE_CODE%","response_flags":"%RESPONSE_FLAGS%","response_code_details":"%RESPONSE_CODE_DETAILS%","connection_termination_details":"%CONNECTION_TERMINATION_DETAILS%","upstream_transport_failure_reason":"%UPSTREAM_TRANSPORT_FAILURE_REASON%","bytes_received":"%BYTES_RECEIVED%","bytes_sent":"%BYTES_SENT%","duration":"%DURATION%","upstream_service_time":"%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%","x_forwarded_for":"%REQ(X-FORWARDED-FOR)%","user_agent":"%REQ(USER-AGENT)%","request_id":"%REQ(X-REQUEST-ID)%","authority":"%REQ(:AUTHORITY)%","upstream_host":"%UPSTREAM_HOST%","upstream_cluster":"%UPSTREAM_CLUSTER_RAW%","upstream_local_address":"%UPSTREAM_LOCAL_ADDRESS%","downstream_local_address":"%DOWNSTREAM_LOCAL_ADDRESS%","downstream_remote_address":"%DOWNSTREAM_REMOTE_ADDRESS%","requested_server_name":"%REQUESTED_SERVER_NAME%","grpc_status":"%GRPC_STATUS_NUMBER%","traceparent":"%REQ(TRACEPARENT)%","upstream_request_attempt_count":"%UPSTREAM_REQUEST_ATTEMPT_COUNT%"}

@@ -226,3 +226,52 @@ def test_payload_ids_convert_to_protobuf_json():
                                 trace_service_pb2.ExportTraceServiceRequest())
     assert msg.resource_spans[0].scope_spans[0].spans[1].span_id.hex() == sid
     assert msg.resource_spans[0].scope_spans[0].spans[1].kind == 3
+
+
+# ---- increment 5: Envoy access log artefact, gRPC code tally, K18 round trip ----------
+
+def test_envoylogs_workload_from_stream_and_kept_out_of_logs_csv(tmp_path):
+    from provrca_bench.trackb import envoylogs
+    (tmp_path / "pods.json").write_text(json.dumps({"items": [
+        {"metadata": {"name": "frontend-77-abcde",
+                      "ownerReferences": [{"kind": "ReplicaSet", "name": "frontend-77"}]}}]}))
+    (tmp_path / "logs").mkdir()
+    out_entry = {"start_time": "2026-11-29T05:00:00.100Z", "response_flags": "UT", "grpc_status": 14,
+                 "upstream_cluster": "outbound|7000||currencyservice.ob.svc.cluster.local",
+                 "upstream_request_attempt_count": 1, "authority": "checkoutservice:5050"}
+    in_entry = dict(out_entry, response_flags="-", grpc_status=0, upstream_cluster="inbound|8080||")
+    (tmp_path / "logs" / "frontend-77-abcde__istio-proxy.log").write_text(
+        f"2026-11-29T05:00:00.2Z {json.dumps(out_entry)}\n2026-11-29T05:00:00.3Z {json.dumps(in_entry)}\n"
+        "2026-11-29T05:00:00.4Z 2026-11-29T05:00:00Z info envoy starting\n")
+    (tmp_path / "logs" / "frontend-77-abcde__server.log").write_text("2026-11-29T05:00:00Z app\n")
+    s = envoylogs.convert(tmp_path, tmp_path / "envoy.jsonl")
+    recs = [json.loads(x) for x in open(tmp_path / "envoy.jsonl")]
+    assert s["lines_by_kind"] == {"access": 2, "other": 1}
+    assert {r["workload"] for r in recs} == {"frontend"}   # the stream, not the body's authority
+    assert [r.get("direction") for r in recs] == ["outbound", "inbound", None]
+    assert recs[0]["access"]["response_flags"] == "UT"
+    k = kubelogs.convert(tmp_path, tmp_path / "logs.jsonl")   # proxy lines never reach logs.csv
+    assert k["lines_by_container"] == {"frontend": 1}
+
+
+def test_grpc_codes_tally_and_k18_round_trip(tmp_path):
+    from provrca_bench.trackb import grpc_codes as gc
+
+    def sp(sid, code, kind):
+        s = _span(sid, kind=kind, name="hipstershop.CurrencyService/Convert", method="Convert")
+        s["attributes"].append({"key": "rpc.grpc.status_code", "value": {"intValue": str(code)}})
+        return s
+    p = _otlp(tmp_path, _res("frontendservice", "frontend", [sp("01" * 8, 14, 3), sp("02" * 8, 0, 3)]),
+              _res("currencyservice", "currencyservice", [sp("03" * 8, 1, 2)]))
+    res, df = gc.span_codes(str(p), 0, start=0, inject=1, end=2)
+    assert res["totals"]["post"] == {"spans": 3, "nonzero": 2, "nonzero_by_code": {"14": 1, "1": 1}}
+    case = tmp_path / "case"
+    _traces_csv(case, ["01" * 8, "02" * 8, "03" * 8], ["frontendservice"] * 2 + ["currencyservice"])
+    t = pd.read_csv(case / "traces.csv", dtype={"spanID": str})
+    t["statusCode"] = [14, 0, 1]
+    t.to_csv(case / "traces.csv", index=False)
+    assert gc.k18(df, str(case / "traces.csv"))["result"] == "pass"
+    t["statusCode"] = [0, 0, 1]                    # a non-zero code lost in conversion
+    t.to_csv(case / "traces.csv", index=False)
+    k = gc.k18(df, str(case / "traces.csv"))
+    assert k["result"] == "fail" and k["differ"] == ["01" * 8]

@@ -1,0 +1,12 @@
+# Chaos Mesh 2.8.8 (increment 5; plan section 6). k3s runs its own containerd, whose socket is
+# not at the default path: chaos-daemon must talk to /run/k3s/containerd/containerd.sock.
+# Inside a k3d node container that is where k3s puts it (checked on the worker).
+chaosDaemon:
+  runtime: containerd
+  socketPath: /run/k3s/containerd/containerd.sock
+dashboard:
+  create: false          # no UI: experiments are applied as manifests by the operator scripts
+controllerManager:
+  replicaCount: 1
+  # Only namespace `ob` may be targeted (Online Boutique); everything else is off limits.
+  enableFilterNamespace: true

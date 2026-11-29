@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Fetch the pinned tools that the worker does not already have, into ~/trackb-cache:
-#   kubectl matching the cluster minor, and the Istio release tarball (for its helm charts).
+#   kubectl matching the cluster minor, the Istio release tarball (for its helm charts), and the
+#   Prometheus and Chaos Mesh charts.
 # Idempotent; verifies checksums.
 . "$(dirname "$0")/lib.sh"
 mkdir -p "$CACHE/bin"
@@ -34,6 +35,13 @@ if ! echo "$PROM_CHART_SHA256  $PROM_TGZ" | sha256sum -c --status - 2>/dev/null;
     echo "helm pull failed (attempt $i), retrying" >&2; sleep 10
   done
   echo "$PROM_CHART_SHA256  $PROM_TGZ" | sha256sum -c -
+fi
+
+CHAOS_TGZ="$CACHE/chaos-mesh-$CHAOS_CHART_VERSION.tgz"
+if ! echo "$CHAOS_CHART_SHA256  $CHAOS_TGZ" | sha256sum -c --status - 2>/dev/null; then
+  log "chaos-mesh chart $CHAOS_CHART_VERSION"
+  curl -fsSL --retry 3 -o "$CHAOS_TGZ" "$CHAOS_CHART_REPO/chaos-mesh-$CHAOS_CHART_VERSION.tgz"
+  echo "$CHAOS_CHART_SHA256  $CHAOS_TGZ" | sha256sum -c -
 fi
 
 for b in docker k3d helm terraform; do command -v "$b" >/dev/null || { echo "missing $b" >&2; exit 1; }; done

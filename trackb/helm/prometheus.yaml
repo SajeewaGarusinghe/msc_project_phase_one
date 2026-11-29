@@ -8,8 +8,17 @@ prometheus-pushgateway:
   enabled: false
 kube-state-metrics:
   enabled: false         # not part of RE2-OB's metric set
+# increment 5 (decisions log "Track B parity decisions" 2): node-exporter on, for RE2-OB's 13
+# node-* families in metrics.csv. Infrastructure-written; scraped only by the `node-exporter` job
+# below (its prometheus.io annotations are inert: the annotation-driven jobs are disabled).
+# hostNetwork + hostPID + /proc and /sys hostPath are what it needs, so namespace `monitoring`
+# enforces PSS "privileged" (warn/audit stay "restricted"; manifests/platform/namespaces.yaml).
+# The / mount is off: k3d node containers' / is not a shared mount, and no RE2 family needs it.
 prometheus-node-exporter:
-  enabled: false         # not part of RE2-OB's metric set
+  enabled: true
+  hostRootFsMount:
+    enabled: false
+  prometheusScrape: false
 server:
   global:
     scrape_interval: 15s
@@ -65,6 +74,18 @@ scrapeConfigs:
         target_label: pod
       - source_labels: [__meta_kubernetes_pod_label_app]
         target_label: app
+
+  # node-exporter (increment 5): one target per node, labelled with the node's name.
+  node-exporter:
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces: {names: [monitoring]}
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_container_port_number]
+        action: keep
+        regex: prometheus-node-exporter;9100
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
 
   # the collector's own telemetry (otelcol_receiver_refused_spans etc., review D3)
   otel-collector:

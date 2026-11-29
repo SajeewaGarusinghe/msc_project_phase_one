@@ -55,3 +55,15 @@ OTELCOL_IMAGE=otel/opentelemetry-collector-contrib:0.165.0
 SENDER_BASE_IMAGE=python:3.12.16-slim
 SENDER_IMAGE=trackb/otlp-sender:0.2.0   # increment 4: probe.py send-span gained --kind/--count/--rpc-*
 SENDER_PIP="opentelemetry-proto==1.45.2 grpcio==1.85.4 protobuf==7.36.2"
+
+# ---------------------------------------------------------------------------------------
+# Increment 5
+# Chaos Mesh 2.8.8 (chart == app version). 2.8.9 was published 2026-11-28, one day before this
+# increment; 2.8.8 (2026-11-06) is the newest release that has been out for more than a day.
+# Images set by the chart: ghcr.io/chaos-mesh/{chaos-mesh,chaos-daemon}:v2.8.8 (dashboard off).
+CHAOS_CHART_REPO=https://charts.chaos-mesh.org
+CHAOS_CHART_VERSION=2.8.8
+CHAOS_CHART_SHA256=35f3caded3d33428d0864eb6d6ece97a5d859a1c0a6e49020fb4d07dd3676bdf  # chaos-mesh-2.8.8.tgz (repo index digest)
+# node-exporter: the prometheus chart's subchart prometheus-node-exporter 6.0.0, image
+#   quay.io/prometheus/node-exporter:v1.13.1 (set by the chart)
+# loadgenerator USERS: set in manifests/ob/patch-per-deployment.yaml (measured rate in NOTES.md)

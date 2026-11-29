@@ -1,0 +1,18 @@
+# G2-T1b (a) proxy_timeout: an Istio route timeout on the callee currencyservice, per caller
+# (sourceLabels), set from the probe's server-span durations under the hog (stress-plan.json):
+# frontend near p75, checkout near p50 (review: a frontend p50 timeout would starve checkout).
+# The client sidecar answers a timed-out request itself (response flag UT); Istio's default retry
+# policy is left as it is (a route timeout is not retried).
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata: {name: stress-proxy-timeout, namespace: ob}
+spec:
+  hosts: [currencyservice]
+  http:
+    - match: [{sourceLabels: {app: frontend}}]
+      timeout: __T_FE__
+      route: [{destination: {host: currencyservice}}]
+    - match: [{sourceLabels: {app: checkoutservice}}]
+      timeout: __T_CO__
+      route: [{destination: {host: currencyservice}}]
+    - route: [{destination: {host: currencyservice}}]

@@ -1,0 +1,12 @@
+# G2-T1b CPU hog inside the callee's `server` container (Chaos Mesh StressChaos, the same
+# mechanism as the cpu fault template). Raises the server's own processing time, so a request
+# can outlast a proxy timeout while the server keeps running. Filled: __NAME__ __TARGET__ __DURATION__.
+apiVersion: chaos-mesh.org/v1alpha1
+kind: StressChaos
+metadata: {name: __NAME__, namespace: ob}
+spec:
+  mode: all
+  selector: {namespaces: [ob], labelSelectors: {app: __TARGET__}}
+  containerNames: [server]
+  duration: __DURATION__
+  stressors: {cpu: {workers: 2, load: 100}}

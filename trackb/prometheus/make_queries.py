@@ -16,6 +16,11 @@ Choices (NOTES.md, increment 3, has the reasons):
   latency and bytes: destination_workload (RE2 has frontend but no frontend-external there);
 * error = HTTP 5xx, HTTP 0 (reset) or a non-zero gRPC status, because Istio reports gRPC errors
   with HTTP 200: a 5xx-only query could never yield RE2's adservice/currencyservice columns.
+* node-* (increment 5, node-exporter): RE2-OB's 13 node families, keyed by node name (RE2: the GKE
+  node, here the k3d node), from job node-exporter only. RE2's values are rate() of every series,
+  gauges included (node-memory-active-bytes has median ~3.6e3 on re2-ob-0001: a per-second change,
+  not a byte count), and CPU is x100 (~395 on 4-CPU nodes: all modes summed). Reproduced as such.
+  Devices are summed per node; the network families leave out `lo`.
 
   python trackb/prometheus/make_queries.py     # rewrites both JSON files next to this script
 """
@@ -33,6 +38,22 @@ CTR = f'{CADV},{POD_APPS},container=~"server|redis"'          # app containers, 
 NET = f'{CADV},{POD_NET},interface="eth0"'                     # pod-level network series
 IST = 'job="envoy-stats",namespace="ob",reporter="destination",destination_workload_namespace="ob"'
 W = "1m"
+NODE = 'job="node-exporter"'
+NODE_FAMILIES = {   # RE2 family -> node-exporter metric (rate() of each, summed per node)
+    "node-cpu-seconds-total": "node_cpu_seconds_total",
+    "node-memory-active-bytes": "node_memory_Active_bytes",
+    "node-memory-inactive-bytes": "node_memory_Inactive_bytes",
+    "node-disk-reads-completed-total": "node_disk_reads_completed_total",
+    "node-disk-writes-completed-total": "node_disk_writes_completed_total",
+    "node-disk-read-bytes-total": "node_disk_read_bytes_total",
+    "node-disk-written-bytes-total": "node_disk_written_bytes_total",
+    "node-network-receive-packets-total": "node_network_receive_packets_total",
+    "node-network-transmit-packets-total": "node_network_transmit_packets_total",
+    "node-network-receive-errs-total": "node_network_receive_errs_total",
+    "node-network-transmit-errs-total": "node_network_transmit_errs_total",
+    "node-network-receive-drop-total": "node_network_receive_drop_total",
+    "node-network-transmit-drop-total": "node_network_transmit_drop_total",
+}
 
 
 def by_pod(expr):
@@ -97,6 +118,11 @@ def metrics_queries():
         m[f"istio-latency-{q}"] = istio_quantile(q / 100, "istio_request_duration_milliseconds_bucket")
     for q in (50, 90, 95, 99):
         m[f"istio-bytes-{q}"] = istio_quantile(q / 100, "istio_request_bytes_bucket")
+    for fam, metric in NODE_FAMILIES.items():
+        sel = NODE + (',device!="lo"' if metric.startswith("node_network") else "")
+        scale = " * 100" if fam == "node-cpu-seconds-total" else ""
+        m[fam] = {"query": f'sum by (svc) ({_svc(f"rate({metric}{{{sel}}}[{W}])", "node")}){scale}',
+                  "label": "svc"}
     return m
 
 

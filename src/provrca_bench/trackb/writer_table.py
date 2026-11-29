@@ -33,15 +33,20 @@ WRITERS = {
     "kubernetes-nodes-cadvisor": ("kubelet / cAdvisor on the node",
                                   "cgroup accounting read by the kubelet; the container's own "
                                   "process never writes it"),
+    "node-exporter": ("node-exporter DaemonSet in `monitoring` (hostNetwork, reads the node's "
+                      "/proc and /sys)", "kernel counters of the node, read by an infrastructure "
+                      "pod in a namespace `ob` cannot reach; no application writes them"),
 }
 
 
 def metric_names(query: str) -> list[str]:
-    return sorted(set(re.findall(r"\b((?:container|istio)_[a-z_]+)\{", query)))
+    return sorted(set(re.findall(r"\b((?:container|istio|node)_[A-Za-z_]+)\{", query)))
 
 
 def jobs_of(url: str, metric: str, start: int, end: int) -> dict[str, int]:
-    q = f'count by (job) (count_over_time({metric}{{namespace="ob"}}[{end - start}s]))'
+    # node_* series are per node, not per namespace (increment 5)
+    sel = "" if metric.startswith("node_") else 'namespace="ob"'
+    q = f'count by (job) (count_over_time({metric}{{{sel}}}[{end - start}s]))'
     r = requests.get(url.rstrip("/") + "/api/v1/query", params={"query": q, "time": end}, timeout=60)
     r.raise_for_status()
     return {x["metric"].get("job", ""): int(float(x["value"][1])) for x in r.json()["data"]["result"]}
