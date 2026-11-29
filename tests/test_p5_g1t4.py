@@ -216,7 +216,7 @@ CODE_PAIRS = {   # name: (client span id, server span id, client code, server co
     "ok_nonzero": ("2200000000000022", "2300000000000023", 5, 5),   # OK_STATUS on 5/5
     "cancelled": ("2400000000000024", "2500000000000025", 1, 0),    # grpc_client_generated 1
     "deadline": ("2600000000000026", "2700000000000027", 4, 0),     # grpc_client_generated 4
-    "unavailable": ("2800000000000028", "2900000000000029", 14, 0), # client_generated_possible
+    "unavailable": ("2800000000000028", "2900000000000029", 14, 0), # R1 proxy_timeout_possible, R2 client_generated_possible
 }
 
 
@@ -274,7 +274,8 @@ def test_full_record_on_code_cases(tmp_path):
             assert (r[k].r1_reason, r[k].r1_detail) == ("NA_BOUNDARY", d)
             assert (r[k].r2_reason, r[k].r2_detail) == ("NA_STATUS_LOSSY", d)
         u = r["unavailable"]
-        assert (u.reason, u.r1_reason) == ("OK_ENCLOSED", "OK_ENCLOSED")   # R2 hidden by combine
+        # since the 29 Nov amendment R1 abstains on client 14 (proxy_timeout_possible); both rules unknown
+        assert (u.reason, u.r1_reason, u.r1_detail) == ("NA_BOUNDARY", "NA_BOUNDARY", "proxy_timeout_possible")
         assert (u.r2_reason, u.r2_detail, u.client_code) == ("NA_STATUS_LOSSY",
                                                              "client_generated_possible", "14")
         assert u.route == "frontendservice>checkoutservice/PlaceOrder" and u.tier == "STRONG"
@@ -285,7 +286,7 @@ def test_full_record_on_code_cases(tmp_path):
 
 
 @pytest.mark.parametrize("which,row,code,field", [
-    ("server", "conflict_srv", "13", "server_code"), ("client", "c1", "14", "client_code")])
+    ("server", "conflict_srv", "13", "server_code"), ("client", "c1", "13", "client_code")])
 def test_status_code_negative_control_on_file(tmp_path, which, row, code, field):
     """A conversion step that changes statusCode makes G1-T4 fail and names the field. The client
     case moves only R2 (combine keeps R1's OK_ENCLOSED), so the old (verdict, reason, detail)

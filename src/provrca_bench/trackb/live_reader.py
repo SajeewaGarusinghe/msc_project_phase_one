@@ -457,7 +457,9 @@ def negative_controls(live_j: pd.DataFrame, conv: pd.DataFrame, jc: pd.DataFrame
               "route": jc.route[i], "record_before": jc.loc[i, RECORD_FIELDS].to_dict()}
     specs = [
         ("server_statusCode", i, "statusCode", "13", "server_code"),
-        ("client_statusCode", ci, "statusCode", "14", "client_code"),
+        # 13, not 14: since the 29 Nov table amendment R1 abstains on client 14, which would move R1 too;
+        # 13 over server 0 moves only R2 (client_generated_possible), the case the old key missed
+        ("client_statusCode", ci, "statusCode", "13", "client_code"),
         ("server_duration", i, "duration", str(int(conv.duration[i]) + 1_000_000), "server_us"),
     ]
     out = []
