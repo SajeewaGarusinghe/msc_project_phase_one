@@ -5,7 +5,6 @@
   "currencyservice": "currencyservice",
   "emailservice": "emailservice",
   "frontend": "frontendservice",
-  "loadgenerator": "loadgenerator",
   "paymentservice": "paymentservice",
   "productcatalogservice": "productcatalogservice",
   "recommendationservice": "recommendationservice",

@@ -21,8 +21,9 @@ from provrca_bench.trackb.otlp import span_rows
 from provrca_bench.trackb.payload import handmade
 
 CFG = Config.load()
+# loadgenerator emits no spans and is not in the sender map (post-build security review, fix 5)
 OB_DEPLOYMENTS = {"adservice", "cartservice", "checkoutservice", "currencyservice", "emailservice",
-                  "frontend", "loadgenerator", "paymentservice", "productcatalogservice",
+                  "frontend", "paymentservice", "productcatalogservice",
                   "recommendationservice", "shippingservice"}
 
 
