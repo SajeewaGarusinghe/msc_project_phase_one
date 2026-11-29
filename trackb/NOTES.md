@@ -246,3 +246,86 @@ which is in the test image, not the repo venv). Copies under
   (increment 7): use node-exporter's disk series, or drop disk from Track B's grid with a
   disclosed reason. socket, delay and loss (with the K18 round trip) to be re-run.
 - The increment-5 agent was stopped by a usage limit mid-run; the coordinator resumed by hand.
+
+## Image digests (post-build security review, fix 8; 29 Nov)
+
+- `digests.lock` records image -> tag -> digest for every image the cluster runs, plus the k3d node
+  images, the locally built test image and its python base, each with where it was read. Collected
+  read-only on the worker during the running capture (pod imageIDs, `docker images --digests` /
+  `docker image inspect`, `crictl inspecti` in the k3d nodes, `docker buildx imagetools inspect`
+  for the python base). Nothing was applied, deleted or pulled.
+- **Pinned by digest in files** (repo:tag@sha256, rendered offline with `kubectl kustomize`,
+  `helm template` and `istioctl kube-inject` to confirm every container gets the pinned reference):
+  OB v0.9.0's 11 service images, redis and busybox (`manifests/ob/kustomization.yaml`); the collector
+  and its busybox (`manifests/collector/deployment.yaml`); istiod, the injected proxyv2 (istio-proxy and
+  istio-validation) and install-cni (`helm/istiod.yaml`, `helm/istio-cni.yaml`); prometheus,
+  config-reloader, node-exporter (`helm/prometheus.yaml`; the chart drops the tag for the first two and
+  renders repo@sha256); chaos-mesh, chaos-daemon, chaos-coredns (`helm/chaos-mesh.yaml`); the python
+  base of the test image (`scripts/24-test-image.sh` reads the digest from `digests.lock`; the
+  Dockerfile default carries it too).
+- **The pinned references take effect on the next `up.sh` or apply.** The running pods still use
+  the tag references; the digests they run are the ones locked, so the next apply rolls the pods to
+  the same images. Editing `helm/`, `manifests/` and `scripts/2*.sh` changes terraform's
+  `platform_hash`, so the next `up.sh` re-runs the platform install (pods roll; the injected
+  sidecars change only when the `ob` pods are re-created).
+- **Not pinned in files, recorded and checked live instead:** `rancher/k3s` (k3d/cluster.yaml keeps
+  the tag: any edit to `k3d/cluster.yaml` or `versions.lock` changes terraform's `cluster_hash`, and
+  the next `up.sh` would delete and re-create the cluster; and k3d v5.7.5 with a tag@digest image was
+  not tested), the k3s-bundled system images (coredns, klipper-helm, local-path-provisioner,
+  metrics-server: set by k3s, no Track B file names them), the k3d proxy/tools images (set by k3d),
+  and `trackb/otlp-sender:0.2.0` (built locally, imported with `imagePullPolicy: Never`, no registry
+  digest; its image IDs are locked instead: node config digest `sha256:f3026fba...`, docker index
+  `sha256:5b5a5c26...`). For the same reason `digests.lock` is a separate file, not part of
+  `versions.lock`.
+- **Rebuild check:** `scripts/check_digests.sh` (first test in `run_tests.sh`, read-only, creates
+  no pod) compares the running images, the node containers and the test image in every node and in
+  the worker's docker with `digests.lock`, and every digest written in `manifests/`, `helm/`, `k3d/`.
+  A rebuild of the test image without the buildkit cache gives a new image ID and fails the check
+  until the two otlp-sender lines are updated. Run against the live cluster on 29 Nov: pass (30 pods,
+  28 distinct image digests, 4 node containers, test image in 3 nodes); a lock with one changed redis digest
+  makes it fail (static and pod checks).
+- The python base `python:3.12.16-slim` was no longer in the worker's docker, so its digest is the
+  registry index on 29 Nov; its amd64 layer diff_ids equal layers 1-4 of `trackb/otlp-sender:0.2.0`,
+  so it is the base that build used.
+
+
+# Increment 6: `live_reader` and G1-T4 pre-conversion equivalence (built 2026-11-29, offline)
+
+- **What it is (D6):** ProvRCA judges the collector's raw OTLP after capture (the *pre-conversion
+  stream*) and the converted case (`rcaeval-convert traces` -> `add_sender` -> `traces.csv`, read
+  as the runner reads a task view: `dtype=str`, `keep_default_na=False`; `rcaeval-agent export`
+  hard-links `traces.csv` into the task view unchanged). Verdicts are compared per spanID on
+  (verdict, reason, detail). It is **pre-conversion equivalence, not online judging**.
+- **Independence (change 7):** `src/provrca_bench/trackb/live_reader.py` imports only pandas and
+  the chain (`chain.judge_spans`, `rules.Config`); no RCAEval, `trackb.otlp`, `add_sender` or
+  `trackb.g1` (a unit test parses its imports). Written from the OTLP/JSON encoding; it matches
+  the converter's *definitions*: lower-case hex ids, `duration = floor((end_ns - start_ns)/1000)`
+  µs, `statusCode` = `rpc.grpc.status_code`, else HTTP code / 2 on status ERROR, else 0;
+  `serviceName` = resource `service.name`, `sender` = resource `provrca.sender`. Config
+  `config/provrca/track-b.json`, map `config/provrca/trackb_sender_map.json`.
+- **Duplicate span ids** are reported (`duplicates_live`, split by same / different sender) and
+  never dropped: the live table keeps every span in file order, and the comparison is per spanID
+  on the multiset of verdicts. A per-id row-count table itemises any span-count difference. A
+  per-column diff (`column_diffs`) names the conversion step if verdicts ever differ.
+- **Run:** `trackb/scripts/g1_t4_equivalence.sh` (no cluster access) ->
+  `out/g1t4-20261129T095729Z/g1_t4.json`, copied to `Msc-project/09-results/p5/2026-11-29-trackb/inc6/`.
+  **Pass on all three streams**, 0 mismatches, span counts equal, 0 duplicate ids, every chain
+  column identical:
+
+  | Stream | OTLP spans | traces.csv rows | identical |
+  |---|---|---|---|
+  | clean_baseline/1 (capture-20261129T051906Z) | 85,167 | 85,167 | 85,167 |
+  | G1-T1 capture g1t1-20261129T055434Z (converted in the run dir; 50 attacker + 1 UNATTRIBUTED span) | 15,046 | 15,046 | 15,046 |
+  | clean_baseline_payment_oom/1 (capture-20261129T090007Z) | 390,252 | 390,252 | 390,252 |
+
+- **Negative control on real data:** one checkoutservice server span in a copy of
+  clean_baseline/1's `traces.csv` lengthened by 1 s -> `fail`, exactly that span mismatched
+  (OK_ENCLOSED -> R1_ENCLOSURE_FAIL), `column_diffs.duration = 1`.
+- **Limits.** The clean streams contain no contradicted verdict and no non-zero gRPC code, so the
+  R1-fail / R2 paths are exercised on real data only by the negative control and in the unit tests
+  (`tests/test_p5_g1t4.py`). The plan's 3 incidents and the full 30 follow when the fault captures
+  exist (increment 7). G1-T1 had no converted case; the script builds one in the run dir exactly as
+  `export_case.sh` does (traces only). `add_sender` refuses duplicate ids, so a stream with them can
+  be judged live-only; the converted side cannot exist for it by design.
+- The worker's `config/provrca/` lacked `track-b.json`/`track-b.lock` and had the older sender map
+  (with `loadgenerator`); the local versions were rsynced before the run.
