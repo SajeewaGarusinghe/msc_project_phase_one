@@ -1,0 +1,16 @@
+{
+  "logs": {
+    "delta_c": 10,
+    "delta_max": "inf",
+    "n_log": 5,
+    "r_log": 2,
+    "z_m": 3
+  },
+  "traces": {
+    "delta_c": 10,
+    "delta_max": "inf",
+    "e_err": 0.1,
+    "r_lat": 3,
+    "z_m": 20
+  }
+}

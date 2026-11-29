@@ -86,8 +86,10 @@ class Runner:
         a = [str(self.opt / "venv" / "bin" / "python"), "-m", "provrca_bench.arms.run_arm",
              "--arm", job.arm, "--mode", job.mode, "--input", str(vdir), "--run", str(run),
              "--run-id", run_id, "--model", self.model, "--max-cost-usd", str(self.max_cost_usd)]
-        if job.arm != "D0":
+        if job.arm in ("D1", "D4"):
             a += ["--config", str(self.opt / "config" / "track-a.json")]
+        elif job.arm == "D2":                     # D2's frozen parameters (spec draft 3, section 3)
+            a += ["--config", str(self.opt / "config" / "d2.json")]
         if probe is not None:
             a += ["--probe", str(probe)]
         else:

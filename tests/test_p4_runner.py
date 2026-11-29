@@ -71,7 +71,7 @@ def _ready() -> str | None:
 
 
 @real
-@pytest.mark.parametrize("arm", ["D0", "D1", "D4"])
+@pytest.mark.parametrize("arm", ["D0", "D1", "D2", "D3", "D4"])
 def test_p3_t6_p4_t1_the_arm_process_passes_the_boundary_probe(arm, tmp_path):
     why = _ready()
     if why:

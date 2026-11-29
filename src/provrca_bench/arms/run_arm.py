@@ -34,7 +34,7 @@ from typing import Any, Callable
 #: sets KMP_* at import): what A4 asks about is what the runner passed in
 START_ENV = sorted(os.environ)
 
-ARMS = ("D0", "D1", "D4")
+ARMS = ("D0", "D1", "D2", "D3", "D4")
 EXIT_DAILY_QUOTA = 75
 EXIT_FAILED = 3
 
@@ -139,20 +139,34 @@ def prepare(arm: str, mode: str, input_dir: Path, run: Path, config: Path | None
         return D0(), present(input_dir, run / "case"), info
     from provrca_bench.provrca.demotion import (DEMOTES, ProvRCALayer, build_view, case_records,
                                                 drop_masks, write_case_audit)
-    from provrca_bench.provrca.rules import Config
-    cfg = Config.load(config) if config else Config.load()
-    records = case_records(input_dir, cfg)
+    if arm in ("D2", "D3"):
+        from provrca_bench.arms import comparators as cmp
+        if arm == "D3":
+            records, cinfo = cmp.d3_records(input_dir)
+            config_sha = None
+        else:
+            records, cinfo, config_sha = cmp.d2_records(input_dir, config)
+        cfg = None
+    else:
+        from provrca_bench.provrca.rules import Config
+        cfg = Config.load(config) if config else Config.load()
+        records = case_records(input_dir, cfg)
     drop_spans, drop_logs = drop_masks(records, DEMOTES[arm])
-    info.update(withheld_spans=int(drop_spans.sum()), withheld_logs=int(drop_logs.sum()),
-                table_sha256=cfg.sha256)
+    info.update(withheld_spans=int(drop_spans.sum()), withheld_logs=int(drop_logs.sum()))
+    if cfg is not None:
+        info["table_sha256"] = cfg.sha256
     if mode == "M1":
         view = input_dir
     else:
         (run / "views").mkdir(exist_ok=True)
         view = build_view(input_dir, run / "views", drop_spans=drop_spans, drop_logs=drop_logs,
                           python=python)
-    write_case_audit(run / "audit", run_id=run_id, case_id=task["case_id"], records=records,
-                     arm=arm, cfg=cfg, view=view)
+    if cfg is None:
+        cmp.write_comparator_audit(run / "audit", case_id=task["case_id"], arm=arm, records=records,
+                                   info=cinfo, view=view, config_sha256=config_sha)
+    else:
+        write_case_audit(run / "audit", run_id=run_id, case_id=task["case_id"], records=records,
+                         arm=arm, cfg=cfg, view=view)
     layer = ProvRCALayer(arm=arm, mode=mode, records=records, task=task)
     return layer, present(view, run / "case"), info
 

@@ -26,6 +26,8 @@ mkdir -p /opt/provrca-arm/config
 cp config/provrca/track-a.json config/provrca/track-a.lock /opt/provrca-arm/config/ 2>/dev/null \
   || cp config/provrca/track-a.json /opt/provrca-arm/config/
 sha256sum /opt/provrca-arm/config/track-a.json > /opt/provrca-arm/config/track-a.json.sha256
+cp config/comparators/d2.json /opt/provrca-arm/config/d2.json
+sha256sum /opt/provrca-arm/config/d2.json > /opt/provrca-arm/config/d2.json.sha256
 git rev-parse HEAD > /opt/provrca-arm/code_commit
 sudo chown -R root:root /opt/provrca-arm
 sudo chmod -R a+rX,go-w /opt/provrca-arm
