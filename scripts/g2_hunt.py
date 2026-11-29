@@ -1194,7 +1194,7 @@ def write_trackb_report(a, cfg, lock, commit, dirty, runtime, res, missing, list
             gaps = [c for c in r["tb"].get("access_coverage", []) if c["starts_late_s"] > 60 or c["ends_early_s"] > 60]
             if gaps:
                 w(f"  - **Access-log coverage gap in `{r['case']}`** (sidecar stream starts > 60 s after the first span "
-                  "or ends > 60 s before the last; likely log rotation before export): " + "; ".join(
+                  "or ends > 60 s before the last; cause not verified, possibly log rotation before export): " + "; ".join(
                       f"{c['workload']} {c['direction']} {c['first_utc']}..{c['last_utc']} UTC (late {c['starts_late_s']} s, "
                       f"early {c['ends_early_s']} s)" for c in gaps)
                   + ". Item 4 (iii) and K20 'unjoined' counts inside a gap reflect the missing log, not a join "
@@ -1213,7 +1213,8 @@ def write_trackb_report(a, cfg, lock, commit, dirty, runtime, res, missing, list
     w("")
     w("## Coverage (category × set)\n")
     w("n = matched pairs on listed routes that show the category's mechanism inside the stressed window; 3/n = "
-      "rule-of-three 95% upper bound on the violation rate. n is the pre-registered exposure and sets the status; "
+      "rule-of-three 95% upper bound on the violation rate (nominal: it assumes independent pairs, and pairs cluster by "
+      "trace and burst). n is the pre-registered exposure and sets the status; "
       "`n_judged` counts those pairs that R1 or R2 actually evaluated (compatible or contradicted), `n_excused` the "
       "rest (a frozen exclusion or item 4 (i)), and `rule_of_three_judged` is 3/n_judged, the bound the rules "
       "actually earn. (c): n counts requests (distinct client spans), not attempts; its n_judged counts retried "
@@ -1251,9 +1252,12 @@ def write_trackb_report(a, cfg, lock, commit, dirty, runtime, res, missing, list
     w("- (iv) only where the capture has **no access-log artefact at all** (the proxy marker unavailable for the "
       "whole capture, as in the T1a sets): item 4's second branch, client code 14 added to R1's client-generated "
       "set, disclosed as narrowing R1's reach.\n")
-    w("An applied response, (i) or (iv), is not yet in the locked table: **it must be recorded in the decisions log "
-      "with the amended table and its new lock hash.** T2-F3 forgeries leave the client's code OK, so the narrowing "
-      "does not touch F3's detection.\n")
+    w("An applied response, (i) or (iv), must be recorded in the decisions log with the amended table and its new "
+      "lock hash. **Amended 29 Nov 2026 (decisions log; lock `afeef5f4…`):** branch (iv) in both tables, an R1-only "
+      "field `r1_client_generated_extra` {14: proxy_timeout_possible}; with it in the table R1 abstains on every "
+      "client code 14, so item 4 no longer fires. **Reach caveat:** an F3 forgery inflates the server span and leaves "
+      "the client's code as the honest client recorded it; where that code is 14, R1 is now blind to F3 on that pair "
+      "(0 such matched pairs on dev; counted per test set at G3).\n")
     if sum(agg["item4"].values()):
         w(md(pd.DataFrame([{"item 4 outcome": k, "pairs": v} for k, v in agg["item4"].most_common()])))
     else:
@@ -1527,7 +1531,9 @@ def main() -> int:
                 return "rules off (no listed route): descriptive only"
             return "tested" if n else "absent"
 
-        row("baseline: all clean matched pairs on listed routes", live_status(base_n), base_n,
+        row("baseline: all clean matched pairs on listed routes" if s != "trackb" else
+            "all matched pairs on listed routes, all Track B captures (stress windows included)",
+            live_status(base_n), base_n,
             "P3-T2 re-run; not a stress category", base_v, counted=False)
         n_all, n_l, v = cat_n(s, "timeout_cancel_code_1_4")
         row("timeouts and cancellations (code 1/4 on a matched pair)", live_status(n_l), n_l,

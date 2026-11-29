@@ -27,6 +27,29 @@ FE, CUR = "frontendservice", "currencyservice"
 
 # ------------------------------------------------------------------ table and lock
 
+@pytest.fixture
+def pre_amendment(tmp_path, monkeypatch):
+    """Item 4's machinery on a table without the 29 Nov amendment (code 14 inside R1), so its branches
+    stay tested; the amended tables make R1 abstain on 14 and item 4 can no longer fire."""
+    import hashlib
+    raw = json.loads(g2.TRACKB_TABLE.read_text())
+    raw["r1_client_generated_extra"] = {}
+    t = tmp_path / "pre-amendment-track-b.json"
+    t.write_text(json.dumps(raw, indent=2) + "\n")
+    lock = tmp_path / "pre.lock"
+    lock.write_text(hashlib.sha256(t.read_bytes()).hexdigest() + "\n")
+    monkeypatch.setattr(g2, "TRACKB_TABLE", t)
+    monkeypatch.setattr(g2, "TRACKB_LOCK", lock)
+    monkeypatch.setattr(g2, "LOCK", lock)
+
+
+def test_amended_table_puts_code_14_outside_r1():
+    cfg = g2.load_table("trackb")
+    assert cfg.r1_client_generated_extra == {14: "proxy_timeout_possible"}
+    assert g2.FROZEN["proxy_timeout_possible"] == "proxy_timeout_possible"
+
+
+
 def test_trackb_table_is_the_locked_one():
     cfg = g2.load_table("trackb")
     assert cfg.sha256 == g2.lock_sha(g2.TRACKB_LOCK)
@@ -251,7 +274,17 @@ def test_access_log_join_by_traceparent_and_time(tmp_path):
     assert j.ut.sum() == 1 and j.loc[_hex(0, 2)].ut
 
 
-def test_case_with_access_log(tmp_path):
+def test_case_with_access_log_on_the_amended_table(tmp_path):
+    # the 29 Nov amendment: R1 abstains on every client code 14, so item 4 never fires; R1 still fails a
+    # plain enclosure break and R2 still catches its conflict
+    p = _by_name(g2.one(("trackb", str(_write_case(tmp_path)))))
+    for n in ("ut_timeout", "code14_no_ut", "code14_unjoined"):   # server outlasts client: hidden would-be fails
+        assert p[n].v_r1 == "excluded:proxy_timeout_possible" and not p[n].item4
+    assert p["uh_with_server"].v_r1 == "not_applicable"            # no would-be fail to hide
+    assert p["plain_r1_fail"].v_r1 == "VIOLATION" and p["r2_conflict"].v_r2 == "VIOLATION"
+
+
+def test_case_with_access_log(tmp_path, pre_amendment):
     res = g2.one(("trackb", str(_write_case(tmp_path))))
     p = _by_name(res)
     assert p["ut_timeout"].v_r1 == g2.ITEM4_UT                                     # (i)
@@ -303,7 +336,7 @@ def test_k20_inconclusive_when_a_non_ok_client_span_is_unjoined(tmp_path):
     assert agg["k20_unjoined"] == 0 and agg["k20_status"].startswith("PASS")
 
 
-def test_item4_i_needs_every_joined_outbound_line_to_carry_ut(tmp_path):
+def test_item4_i_needs_every_joined_outbound_line_to_carry_ut(tmp_path, pre_amendment):
     case = _write_case(tmp_path)
     f = case / g2.ACCESS_LOG
     extra = _access("outbound", "frontend", "a", _hex(0, 2), T0 + 30_000_010, "-", "via_upstream", 14)
@@ -351,7 +384,7 @@ def test_retries_exposure_via_amb_from_pertry(tmp_path):
     assert cc["n_listed_pairs"] == 1 and "AMB_REUSED_CTX" in cc["note"].split("||")[0]
 
 
-def test_trackb_rows_and_g2_line(tmp_path):
+def test_trackb_rows_and_g2_line(tmp_path, pre_amendment):
     res = g2.one(("trackb", str(_write_case(tmp_path))))
     rows, agg = g2.trackb_rows([res], ["stress_client_cancel/1"])
     cov = pd.DataFrame(rows)
@@ -412,7 +445,7 @@ def test_route_drop_check_flags_unfrozen_pairs(tmp_path):
     assert d["R1"]["unfrozen_pairs"] == 1 and d["R1"]["unfrozen_routes"] == "frontendservice>currencyservice/Convert"
 
 
-def test_item4_iii_names_a_caller_log_gap_but_stays_a_violation(tmp_path):
+def test_item4_iii_names_a_caller_log_gap_but_stays_a_violation(tmp_path, pre_amendment):
     case = _write_case(tmp_path)
     f = case / g2.ACCESS_LOG
     keep = []
