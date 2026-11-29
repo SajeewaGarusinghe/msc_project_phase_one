@@ -1,0 +1,333 @@
+"""G2-T1b (Track B) additions to scripts/g2_hunt.py: the locked Track B table, stress windows from
+stress.json, the Envoy access-log join, pre-registration item 4 and K20 (item 6).
+
+Synthetic cases only: the Track B stress captures are judged once, by the real run.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location("g2_hunt", REPO / "scripts" / "g2_hunt.py")
+g2 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(g2)
+
+T0 = 1_795_943_000_000_000  # us
+OP = "hipstershop.CurrencyService/Convert"
+FE, CUR = "frontendservice", "currencyservice"
+
+
+# ------------------------------------------------------------------ table and lock
+
+def test_trackb_table_is_the_locked_one():
+    cfg = g2.load_table("trackb")
+    assert cfg.sha256 == g2.lock_sha(g2.TRACKB_LOCK)
+    assert g2.table_for("trackb")[0].name == "track-b.json"
+    assert g2.table_for("dev")[0].name == "track-a.json"
+
+
+def test_a_table_that_differs_from_its_lock_is_refused(tmp_path, monkeypatch):
+    bad = tmp_path / "track-b.lock"
+    bad.write_text("track-b.json sha256 " + "0" * 64 + " locked ...")
+    monkeypatch.setattr(g2, "TRACKB_LOCK", bad)
+    with pytest.raises(SystemExit):
+        g2.load_table("trackb")
+
+
+def test_epsilon_and_exclusions_unchanged():
+    cfg = g2.load_table("trackb")
+    assert cfg.epsilon_us == 0
+    assert cfg.grpc_client_generated == {1: "client_cancelled", 4: "client_deadline"}  # 14 is not in it
+
+
+# ------------------------------------------------------------------ stress windows
+
+def _stress(kind, actions, plan=None):
+    return {"plan": {"kind": kind, **(plan or {})},
+            "window": {"start": 1000, "end": 2440, "nominal_inject_time": 1720},
+            "actions": [{"t": t, "action": a, "details": d} for t, a, d in actions]}
+
+
+def test_stress_kind():
+    assert g2.stress_kind("stress_retries_pertry/1") == "retries_pertry"
+    assert g2.stress_kind("clean_baseline/2") == "clean"
+
+
+def test_window_from_apply_and_delete_actions():
+    w = g2.stress_windows(_stress("proxy_timeout", [(1721.0, "hog_applied", None),
+                                                   (1722.5, "virtualservice_timeout_applied", None),
+                                                   (2440.0, "virtualservice_timeout_deleted", None)]),
+                          "proxy_timeout")
+    assert len(w) == 1 and w[0]["category"] == g2.CAT_A
+    assert (w[0]["from_us"], w[0]["to_us"]) == (1_722_500_000, 2_440_000_000)
+    assert "fallback" not in w[0]["source"]
+
+
+def test_window_falls_back_to_window_json_and_says_so():
+    w = g2.stress_windows(_stress("retries", [(1725.0, "envoyfilter_unavailable_applied", None)]), "retries")
+    assert w[0]["to_us"] == 2_440_000_000 and "fallback" in w[0]["source"]
+
+
+def test_client_cancel_window_from_plan():
+    w = g2.stress_windows(_stress("client_cancel", [], {"inject_at": 1800, "timeout_until": 2500}), "client_cancel")
+    assert (w[0]["from_us"], w[0]["to_us"]) == (1_800_000_000, 2_500_000_000)
+    assert w[0]["category"] == g2.CAT_B
+
+
+def test_restart_windows_per_event_on_the_target():
+    s = _stress("restart", [(1750.0, "rollout_restart", {"event": 0}), (1770.0, "ready", {"event": 0}),
+                            (1810.0, "delete_pod", {"event": 1}), (1825.0, "ready", {"event": 1})],
+                {"target": "productcatalogservice"})
+    w = g2.stress_windows(s, "restart")
+    assert [(x["from_us"], x["to_us"]) for x in w] == [(1_750_000_000, 1_830_000_000), (1_810_000_000, 1_885_000_000)]
+    assert all(x["service"] == "productcatalogservice" and x["category"] == g2.CAT_D for x in w)
+
+
+def test_retries_pertry_counts_as_category_c():
+    assert g2.CATEGORY_OF["retries_pertry"] == g2.CATEGORY_OF["retries"] == g2.CAT_C
+
+
+def test_clean_capture_has_no_window():
+    assert g2.stress_windows(None, "clean") == []
+
+
+# ------------------------------------------------------------------ item 4
+
+def test_item4_i_ut_is_proxy_timeout():
+    assert g2.item4_verdict(True, 1, True, "UT") == (g2.ITEM4_UT, g2.ITEM4_UT)
+
+
+def test_item4_ii_joined_line_without_ut_is_a_violation():
+    v, lab = g2.item4_verdict(True, 1, False, "UF,URX")
+    assert v == "VIOLATION" and "(ii)" in lab and "UF,URX" in lab
+
+
+def test_item4_iii_join_failure_is_a_violation():
+    v, lab = g2.item4_verdict(True, 0, False, "")
+    assert v == "VIOLATION" and "(iii)" in lab and "join_failure" in lab
+
+
+def test_item4_iv_narrowing_only_without_any_access_log():
+    v, lab = g2.item4_verdict(False, 0, False, "")
+    assert v == lab == g2.ITEM4_14_NOLOG
+    assert "no access-log artefact" in v and "whole capture" in v
+    # a UT marker can only exist with a log; with a log, the narrowing branch is never reached
+    for args in [(True, 0, False, ""), (True, 1, False, "-"), (True, 1, True, "UT")]:
+        assert g2.item4_verdict(*args)[0] != g2.ITEM4_14_NOLOG
+
+
+# ------------------------------------------------------------------ a synthetic Track B case, end to end
+
+def _hex(i, tag):
+    return f"{i:08x}{tag:08x}"
+
+
+def _span(sid, parent, svc, meth, op, start, dur, code="0", trace="t"):
+    return {"time": str(start // 1_000_000), "traceID": (trace * 32)[:32], "spanID": sid, "parentSpanID": parent,
+            "serviceName": svc, "methodName": meth, "operationName": op, "startTimeMillis": str(start // 1000),
+            "startTime": str(start), "duration": str(dur), "statusCode": code,
+            "sender": {"frontendservice": "frontend"}.get(svc, svc)}
+
+
+def _iso(us):
+    return datetime.fromtimestamp(us / 1e6, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _access(direction, workload, trace, span, start_us, flags="-", details="via_upstream", grpc=0, attempts=1):
+    return {"time": _iso(start_us), "pod": workload + "-x", "workload": workload, "kind": "access",
+            "direction": direction,
+            "access": {"start_time": _iso(start_us), "duration": 5, "response_flags": flags,
+                       "response_code_details": details, "grpc_status": grpc, "response_code": 200,
+                       "traceparent": f"00-{(trace * 32)[:32]}-{span}-01", "upstream_request_attempt_count": attempts,
+                       "path": "/" + OP, "upstream_cluster": ("outbound|7000||currencyservice" if direction == "outbound"
+                                                              else "inbound|7000||")}}
+
+
+# (client dur, server dur, client code, server code, outbound flags, details, attempts): what the case holds
+PAIRS = {
+    "ut_timeout":      (1000, 5000, "14", "0", "UT", "upstream_response_timeout", 1),  # item 4 (i)
+    "code14_no_ut":    (1000, 5000, "14", "0", "UF", "upstream_reset_before_response_started", 1),  # (ii)
+    "code14_unjoined": (1000, 5000, "14", "0", None, None, 1),                        # (iii): no line
+    "plain_r1_fail":   (1000, 5000, "0", "0", "-", "via_upstream", 1),                 # VIOLATION
+    "cancelled":       (1000, 5000, "1", "0", "DC", "downstream_remote_disconnect", 1),  # frozen exclusion
+    "r2_conflict":     (5000, 1000, "0", "13", "-", "via_upstream", 1),                # VIOLATION (R2)
+    "retried_ok":      (5000, 1000, "0", "0", "-", "via_upstream", 2),                 # retry exposure, compatible
+    "uh_with_server":  (5000, 1000, "14", "0", "UH", "no_healthy_upstream", 1),       # K20 non-UT failure
+}
+
+
+def _write_case(root: Path, kind: str = "proxy_timeout", with_log: bool = True, amb: bool = False) -> Path:
+    case = root / "trackb-ob" / f"stress_{kind}" / "1"
+    case.mkdir(parents=True)
+    rows, acc = [], []
+    for i, (name, (cd, sd, cc, sc, fl, det, att)) in enumerate(PAIRS.items()):
+        t = T0 + 30_000_000 + i * 1_000_000  # inside the window below
+        tr = "abcdef0123456789"[i]
+        r, c, s = _hex(i, 1), _hex(i, 2), _hex(i, 3)
+        rows += [_span(r, "", FE, "", "frontend", t, 9000, trace=tr),
+                 _span(c, r, FE, "Convert", OP, t + 10, cd, cc, trace=tr),
+                 _span(s, c, CUR, "Convert", "/" + OP, t + 20, sd, sc, trace=tr)]
+        if fl is not None:
+            grpc = int(cc) if det != "via_upstream" else int(sc)
+            acc.append(_access("outbound", "frontend", tr, c, t + 10, fl, det, grpc, att))
+            acc.append(_access("inbound", "currencyservice", tr, c, t + 20, grpc=int(sc)))
+    if amb:  # a per-try-timeout retry: two server spans under one client span on a listed route
+        t = T0 + 50_000_000
+        r, c = _hex(99, 1), _hex(99, 2)
+        rows += [_span(r, "", FE, "", "frontend", t, 9000, trace="9"),
+                 _span(c, r, FE, "Convert", OP, t + 10, 3000, trace="9"),
+                 _span(_hex(99, 3), c, CUR, "Convert", "/" + OP, t + 20, 4000, trace="9"),
+                 _span(_hex(99, 4), c, CUR, "Convert", "/" + OP, t + 2000, 900, trace="9")]
+        acc.append(_access("outbound", "frontend", "9", c, t + 10, attempts=2))
+    # a line with the right traceparent but far away in time: never used
+    acc.append(_access("outbound", "frontend", "a", _hex(0, 2), T0 + 900_000_000, "UT", "upstream_response_timeout", 14))
+    pd.DataFrame(rows).to_csv(case / "traces.csv", index=False)
+    if with_log:
+        (case / g2.ACCESS_LOG).write_text("".join(json.dumps(x) + "\n" for x in acc))
+    acts = {"proxy_timeout": ("virtualservice_timeout_applied", "virtualservice_timeout_deleted"),
+            "retries": ("envoyfilter_unavailable_applied", "envoyfilter_unavailable_deleted"),
+            "retries_pertry": ("virtualservice_retries_applied", "virtualservice_retries_deleted")}[kind]
+    st = {"plan": {"kind": kind, "target": CUR},
+          "window": {"start": T0 / 1e6, "end": T0 / 1e6 + 100, "nominal_inject_time": T0 / 1e6 + 20},
+          "actions": [{"t": T0 / 1e6 + 20, "action": acts[0], "details": None},
+                      {"t": T0 / 1e6 + 60, "action": acts[1], "details": None}]}
+    (case / "stress.json").write_text(json.dumps(st))
+    return case
+
+
+def _by_name(res) -> dict:
+    L = res["listed"].sort_values("c_start").reset_index(drop=True)
+    assert len(L) == len(PAIRS)
+    return {n: L.iloc[i] for i, n in enumerate(PAIRS)}
+
+
+def test_access_log_join_by_traceparent_and_time(tmp_path):
+    case = _write_case(tmp_path)
+    acc = g2.read_access(case / g2.ACCESS_LOG, json.loads(g2.SENDER_MAP.read_text()))
+    assert set(acc.service) == {FE, CUR}
+    # Envoy-generated: UT (twice: one far away in time), UF, UH; never DC (the client's own cancel)
+    assert acc.ut.sum() == 2 and acc.envoy_generated.sum() == 4
+    tr = pd.read_csv(case / "traces.csv", dtype=str)
+    cl = tr[(tr.methodName == "Convert") & (tr.serviceName == FE)]
+    clients = pd.DataFrame({"cid": cl.spanID, "trace": cl.traceID, "svc": cl.serviceName,
+                            "c_start": pd.to_numeric(cl.startTime), "c_dur": pd.to_numeric(cl.duration)})
+    j = g2.join_access(clients, acc)
+    assert len(j) == len(PAIRS) - 1  # code14_unjoined has no line
+    assert (j.n_out == 1).all() and (j.n_in == 1).all()
+    assert j.n_time_mismatch.sum() == 1  # the far-away UT line is not joined
+    assert j.ut.sum() == 1 and j.loc[_hex(0, 2)].ut
+
+
+def test_case_with_access_log(tmp_path):
+    res = g2.one(("trackb", str(_write_case(tmp_path))))
+    p = _by_name(res)
+    assert p["ut_timeout"].v_r1 == g2.ITEM4_UT                                     # (i)
+    assert p["code14_no_ut"].v_r1 == "VIOLATION" and "(ii)" in p["code14_no_ut"].item4  # (ii)
+    assert p["code14_unjoined"].v_r1 == "VIOLATION" and "(iii)" in p["code14_unjoined"].item4  # (iii)
+    assert p["plain_r1_fail"].v_r1 == "VIOLATION"  # never a new exclusion
+    assert p["cancelled"].v_r1 == "excluded:client_cancelled"
+    assert p["r2_conflict"].v_r2 == "VIOLATION"
+    assert p["retried_ok"].v_r1 == "compatible" and p["retried_ok"].env_attempts == 2
+    assert (res["listed"].stress_cat == g2.CAT_A).all()
+    c = res["tb"]["cat"]
+    assert c["n_window_listed"] == len(PAIRS)
+    assert c["n_mech_listed"] == 3  # proxy-generated code 14: the UT, UF and UH local replies
+    assert c["mech_server_ends_after_client"] == 2  # UT and UF pairs: the counter-example shape
+    assert c["viol_window"] == 4
+    assert sum(c["item4_all"].values()) == 3
+    assert res["tb"]["join"]["with_outbound_line"] == len(PAIRS) - 1
+
+
+def test_k20_reports_ut_apart_and_keeps_the_condition_for_other_codes(tmp_path):
+    res = g2.one(("trackb", str(_write_case(tmp_path))))
+    rows, agg = g2.trackb_rows([res], [])
+    assert agg["k20_ut"] == 1 and agg["k20_ut_server"] == 1       # UT: expected, reported apart
+    assert agg["k20_status"] == "FAIL" and agg["k20_fail"] == 2   # UF and UH, each with a server span
+    assert sorted(f["generated_by"] for f in agg["k20_fail_rows"]) == [
+        "envoy_outbound:UF/upstream_reset_before_response_started", "envoy_outbound:UH/no_healthy_upstream"]
+    cov = pd.DataFrame(rows)
+    assert cov.category.str.startswith("K20, UT lines").any()
+
+
+def test_case_without_access_log_takes_item4_iv(tmp_path):
+    res = g2.one(("trackb", str(_write_case(tmp_path, with_log=False))))
+    p = _by_name(res)
+    for n in ("ut_timeout", "code14_no_ut", "code14_unjoined"):
+        assert p[n].v_r1 == g2.ITEM4_14_NOLOG
+    assert p["plain_r1_fail"].v_r1 == "VIOLATION"
+    assert res["tb"]["cat"]["n_mech_listed"] == 4  # code 14, origin unchecked (disclosed in mech_desc)
+    assert "no access log" in res["tb"]["cat"]["mech_desc"]
+    assert all(k[0] == "no_access_log" for k in res["tb"]["k20"])
+
+
+def test_retries_exposure_via_attempt_count_labelled(tmp_path):
+    res = g2.one(("trackb", str(_write_case(tmp_path, kind="retries"))))
+    c = res["tb"]["cat"]
+    assert c["category"] == g2.CAT_C and c["n_attempts_gt1_listed"] == 1
+    rows, _ = g2.trackb_rows([res], [])
+    cc = [r for r in rows if r["category"] == g2.CAT_C][0]
+    assert cc["status"] == "tested" and cc["n_listed_pairs"] == 1
+    assert "attempt_count" in cc["note"] and "no AMB_* exposure" in cc["note"]
+    assert any(r["category"] == "(c) retries: stress_retries/1" for r in rows)
+
+
+def test_retries_exposure_via_amb_from_pertry(tmp_path):
+    a = g2.one(("trackb", str(_write_case(tmp_path / "a", kind="retries_pertry", amb=True))))
+    b = g2.one(("trackb", str(_write_case(tmp_path / "b", kind="retries"))))
+    assert a["tb"]["cat"]["amb_listed_in_window"] == 2
+    rows, _ = g2.trackb_rows([a, b], [])
+    cc = [r for r in rows if r["category"] == g2.CAT_C][0]
+    assert cc["n_listed_pairs"] == 2 and "AMB_REUSED_CTX" in cc["note"].split("||")[0]
+
+
+def test_trackb_rows_and_g2_line(tmp_path):
+    res = g2.one(("trackb", str(_write_case(tmp_path))))
+    rows, agg = g2.trackb_rows([res], ["stress_client_cancel/1"])
+    cov = pd.DataFrame(rows)
+    a = cov[cov.category == g2.CAT_A].iloc[0]
+    assert a.status == "tested" and a.n_listed_pairs == 3 and a.violations == 4
+    b = cov[cov.category == g2.CAT_B].iloc[0]
+    assert b.status == "untested: capture missing"
+    i4 = cov[cov.category.str.startswith("pre-registered response")].iloc[0]
+    assert i4.n_listed_pairs == 1 and i4.violations == 2  # (i) applied once; (ii) and (iii) are violations
+    t1a = {"line": "**G2-T1a: PASS (2 of 4 categories tested)**", "passed": True, "k": 2, "m": 4,
+           "coverage": pd.DataFrame([{"category": "R2 non-OK pairs / Envoy (K20)", "set": "dev", "status": "tested",
+                                      "n_listed_pairs": 104}])}
+    line, tab = g2.g2_t1_line(t1a, cov, tb_pass=False, k20=agg["k20_status"], k20_fail=agg["k20_fail"],
+                              item4=1, k20_ut=agg["k20_ut"])
+    assert line.startswith("**G2-T1 (T1a + T1b): FAIL (2 of 5 categories tested)")
+    assert "K20 FAIL" in line and "UT reported apart: 1" in line and "item 4 applied to 1" in line
+    plain, _ = g2.g2_t1_line(t1a, cov.assign(status="tested"), tb_pass=True, k20="PASS", k20_fail=0, item4=0)
+    assert plain == "**G2-T1 (T1a + T1b): PASS; K20 PASS**"
+
+
+def test_route_drop_check_counts_routes_left(tmp_path):
+    cfg = g2.load_table("trackb")
+    L = pd.DataFrame({"route": ["frontendservice>currencyservice/Convert"], "v_r1": ["VIOLATION"], "v_r2": ["compatible"]})
+    d = {r["rule"]: r for r in g2.route_drop_check(L, cfg.routes, tmp_path)}
+    assert d["R1"]["routes_left"] == 10 and d["R2"]["routes_left"] == 11
+    assert d["R1"]["dropped"] is False
+
+
+def test_item4_iii_names_a_caller_log_gap_but_stays_a_violation(tmp_path):
+    case = _write_case(tmp_path)
+    f = case / g2.ACCESS_LOG
+    keep = []
+    for line in f.read_text().splitlines():
+        x = json.loads(line)
+        late = x["access"]["start_time"] < _iso(T0 + 33_500_000)  # the frontend log "starts" after pair 2
+        if not (x["direction"] == "outbound" and x["workload"] == "frontend" and late):
+            keep.append(line)
+    f.write_text("\n".join(keep) + "\n")
+    res = g2.one(("trackb", str(case)))
+    p = _by_name(res)
+    assert p["ut_timeout"].v_r1 == "VIOLATION"  # (iii): unjoined in a capture with a log
+    assert "(iii)" in p["ut_timeout"].item4 and "outside the caller sidecar's logged span" in p["ut_timeout"].item4
+    fe = [c for c in res["tb"]["access_coverage"] if c["workload"] == "frontend"][0]
+    assert fe["starts_late_s"] > 3
