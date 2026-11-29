@@ -1,13 +1,15 @@
 # Track B threat model (post-build security review, fix 4; 29 Nov 2026)
 
-**What Track B shows:** in one secured deployment, a pod cannot get telemetry accepted under another deployment's identity. The sender attribute is assigned by the collector from the connection, never taken from the client. **What it does not show:** it does not authenticate Track A's historical data, which remains assumed provenance with a simulated sender.
+**What Track B shows:** in one secured deployment, a pod cannot get telemetry accepted under another deployment's identity. The sender attribute is assigned by the collector from the connection, never taken from the client. **Sender map** (`config/provrca/trackb_sender_map.json`, closed, no `attacker-pod`): cartservice, shippingservice and adservice stay in the sender map because they emit logs, whose attribution uses the same map; loadgenerator was removed because it emits neither spans nor converted logs.
+
+**What it does not show:** it does not authenticate Track A's historical data, which remains assumed provenance with a simulated sender.
 
 ## Attacker (T1, the spoofer)
 
 - **Position.** A workload in namespace `ob`: the `attacker-pod` Deployment.
 - **No API rights.**
-  - No service-account token is mounted (`automountServiceAccountToken: false` on every `ob` pod).
-  - No RoleBinding or ClusterRoleBinding grants `ob` service accounts anything.
+  - No API service-account token is mounted (`automountServiceAccountToken: false` on every `ob` pod). The only projected token is Istio's `istio-token` (audience `istio-ca`, which the API server rejects), mounted only in the `istio-proxy` sidecar, never in the app or `attacker` container.
+  - No RoleBinding or ClusterRoleBinding names an `ob` service account, as a ServiceAccount, as the User `system:serviceaccount:ob:*` or through the group `system:serviceaccounts:ob`. The only bindings that reach them are the five Kubernetes bootstrap defaults for every authenticated user or service account (`system:basic-user`, `system:discovery`, `system:public-info-viewer`, `system:service-account-issuer-discovery`, `system:cluster-trust-bundle-discovery`), which allow API discovery, self-review and reading cluster trust bundles only.
   - The attacker therefore cannot create pods, exec into pods, attach ephemeral containers, or name a Deployment after a real service.
 - **No capabilities.**
   - CapEff, CapPrm, CapInh, CapBnd and CapAmb are all 0; `NoNewPrivs=1`; seccomp RuntimeDefault.
@@ -16,7 +18,8 @@
 - **Network.**
   - It can reach the collector's OTLP port, as every `ob` pod must.
   - It cannot reach Prometheus or the Pushgateway (NetworkPolicy; G1-T3b).
-- **Evidence:** `capeff_audit` and G1-T1. The RBAC and token checks are to be added to `capeff_audit.sh` (fix 4).
+- **Evidence:** `capeff_audit` and G1-T1. `capeff_audit.sh --rbac-only` (fix 9; read-only, `get` and `auth can-i` only) checks: (1) every RoleBinding and ClusterRoleBinding and its subjects, failing on any that reaches an `ob` service account other than the five bootstrap defaults above; (2) `kubectl auth can-i --list --as=system:serviceaccount:ob:SA -n ob`, failing on create, patch, update or exec on pods, pods/exec, pods/attach, pods/ephemeralcontainers or deployments, plus 11 explicit `auth can-i` probes that must all answer `no`, for every SA an `ob` Deployment uses, the attacker manifest's SA, `default` and every SA in `ob`; (3) the token check above on every `ob` pod. Without `--rbac-only` it also runs the capability checks on the attacker pod.
+  - **Result (29 Nov 2026, live cluster, attacker not deployed): pass.** `ob` has one service account, `default`, used by all 12 Deployments and by the attacker manifest. Of 89 bindings, only the five bootstrap defaults reach it; `can-i --list` shows no pod, exec, ephemeral-container or deployment rights; all 11 probes answer `no`; all 12 `ob` pods have automount off and only the sidecar's `istio-ca` token. Output: `09-results/p5/2026-11-29-trackb/inc3-4/g1/capeff_rbac_audit.json`. The capability part was not re-run (it needs the attacker deployed).
 
 ## The genuine emitter (T2)
 
