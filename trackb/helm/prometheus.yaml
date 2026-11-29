@@ -16,10 +16,14 @@ kube-state-metrics:
 # The / mount is off: k3d node containers' / is not a shared mount, and no RE2 family needs it.
 prometheus-node-exporter:
   enabled: true
+  image:
+    digest: sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7   # v1.13.1, digests.lock
   hostRootFsMount:
     enabled: false
   prometheusScrape: false
 server:
+  image:
+    digest: sha256:9332054523223e2ddc18d8101799d54a4a8d823b030c53216f063a6c117773cd   # v3.16.0, digests.lock
   global:
     scrape_interval: 15s
     scrape_timeout: 10s
@@ -37,6 +41,13 @@ server:
   containerSecurityContext:
     allowPrivilegeEscalation: false
     capabilities: {drop: [ALL]}
+# Images pinned by digest (digests.lock, post-build review fix 8): server, config-reloader and
+# node-exporter above/below keep the chart's tags and add the digest. Takes effect on the next
+# up.sh / 22-prometheus.sh; nothing was re-applied when the digests were added.
+configmapReload:
+  prometheus:
+    image:
+      digest: sha256:cc74ddedad4ab1c49446971f6d51302ad4303d8660a2018af925c7f62c114304   # v0.95.2
 # Scrape jobs. Chart 31.x builds scrape_configs from the `scrapeConfigs` map. The default
 # jobs that discover targets from workload annotations (pods, service endpoints, services) and
 # the pushgateway job are disabled, so nothing a workload annotates can make Prometheus scrape

@@ -46,6 +46,7 @@ re-run by hand. A change to any platform input re-runs the platform step on the 
 
 | Script | Checks |
 |---|---|
+| `scripts/check_digests.sh` | read-only: every running pod image, the k3d node containers and the locally built test image match `digests.lock`; every digest pinned in `manifests/`, `helm/`, `k3d/` is in the lock |
 | `scripts/g1_t3_policy.sh` | G1-T3: `outsider` cannot reach the collector :4317; `ob` can |
 | `scripts/g1_t3b_monitoring.sh` | G1-T3b: `ob` cannot reach Prometheus :9090; no Pushgateway :9091; admin API off |
 | `scripts/smoke_attribution.sh` | every OB span gets its own deployment as `provrca.sender` (`WINDOW=180`) |

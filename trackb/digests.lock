@@ -1,0 +1,92 @@
+# Track B (P5) image digests: image -> tag -> digest, with where each entry was read.
+# Post-build security review, fix 8. Collected read-only on the worker on 2026-11-29 (cluster
+# k3d-trackb up since increment 5, a capture running): pod imageIDs from
+# `kubectl get pods -A` (status.containerStatuses[].imageID / initContainerStatuses[].imageID),
+# `docker images --digests` / `docker image inspect` on the worker, `crictl inspecti` inside the
+# k3d nodes, and `docker buildx imagetools inspect` (registry read, no pull) for the python base.
+#
+# Columns (whitespace-separated; SOURCE is the rest of the line):
+#   REPOSITORY (fully qualified)  TAG  DIGEST  WHERE  SOURCE
+# WHERE says what scripts/check_digests.sh compares the digest against:
+#   cluster          a container image in some pod: the pod's imageID must equal DIGEST
+#                    (DIGEST = the registry digest the tag resolved to at pull time; for a
+#                    multi-arch image that is the index digest, which is what `image@sha256:` takes)
+#   node-container   a docker container of the k3d cluster: its image ID must equal DIGEST
+#                    (docker 29 uses the containerd image store, so the image ID is the index digest)
+#   k3d-node-image   a locally built image imported into every k3d node (`k3d image import`): the
+#                    node containerd image ID (config digest) must equal DIGEST. No registry digest.
+#   docker-host      the same local image in the worker's docker: its index digest must equal DIGEST
+#   reference        recorded only (build base or tooling image, not running); checked statically
+#
+# Pinned in files (take effect on the next up.sh / apply, see NOTES.md "Image digests"):
+#   manifests/ob/kustomization.yaml (OB v0.9.0, redis, busybox), manifests/collector/deployment.yaml
+#   (collector, busybox), helm/istiod.yaml (pilot, proxyv2), helm/istio-cni.yaml (install-cni),
+#   helm/prometheus.yaml (prometheus, config-reloader, node-exporter), helm/chaos-mesh.yaml
+#   (chaos-mesh, chaos-daemon, chaos-coredns), scripts/24-test-image.sh (python base, read from here).
+# Not pinned in files: rancher/k3s and the k3s-bundled system images, the k3d proxy/tools images,
+# trackb/otlp-sender (local build, imagePullPolicy Never). They are recorded and checked live.
+#
+# REPOSITORY                                                    TAG                     DIGEST                                                                   WHERE           SOURCE
+
+# Online Boutique v0.9.0 (vendored upstream manifest; pinned by digest in manifests/ob/kustomization.yaml)
+gcr.io/google-samples/microservices-demo/adservice              v0.9.0                  sha256:7a62fd95ef19b9379fbb4f8e3523ca2aa417a4039d336ef3246dca91624c60f9  cluster         pod imageID, ob/adservice
+gcr.io/google-samples/microservices-demo/cartservice            v0.9.0                  sha256:b0cf3662e60750e9a449fe14f5bc29f9150db0c553e52795569c477ec783974b  cluster         pod imageID, ob/cartservice
+gcr.io/google-samples/microservices-demo/checkoutservice        v0.9.0                  sha256:b660e1a48bfd95854fb769113dd453811bb8470b7b58b420efead6fad5b5df61  cluster         pod imageID, ob/checkoutservice
+gcr.io/google-samples/microservices-demo/currencyservice        v0.9.0                  sha256:16d16968f90aff24d4170ca7c4c0ff97303612b98c509052d5c3618f6e75937a  cluster         pod imageID, ob/currencyservice
+gcr.io/google-samples/microservices-demo/emailservice           v0.9.0                  sha256:93e25b258931d3148b1de07dc147a557af08153b75c2f1184bcc505cbf20060d  cluster         pod imageID, ob/emailservice
+gcr.io/google-samples/microservices-demo/frontend               v0.9.0                  sha256:68f72fd525591c4879fb28fa9f81740ccfb7b1303e965f6dbc0ea43dbf2023fc  cluster         pod imageID, ob/frontend
+gcr.io/google-samples/microservices-demo/loadgenerator          v0.9.0                  sha256:b8542fe077d6e21dc03ca9d37a863e29140eb1af00ebb5d645c3ec05a093e5a8  cluster         pod imageID, ob/loadgenerator
+gcr.io/google-samples/microservices-demo/paymentservice         v0.9.0                  sha256:ddbec6dd0efd0d34c8d8a6de3c52aad299ec6848fdd43d46cc6d6032ef1ff7c7  cluster         pod imageID, ob/paymentservice
+gcr.io/google-samples/microservices-demo/productcatalogservice  v0.9.0                  sha256:1d51f9e5aa923ff9c338b1b155b39da737306c0ebc230e62ec6271f2b0cb7bef  cluster         pod imageID, ob/productcatalogservice
+gcr.io/google-samples/microservices-demo/recommendationservice  v0.9.0                  sha256:200c10a2f26d77c98e6c6aa32ada517b91de8e75188e66cafc13f7421dd4c408  cluster         pod imageID, ob/recommendationservice
+gcr.io/google-samples/microservices-demo/shippingservice        v0.9.0                  sha256:c906f4bdba49226494bdf3461ab790f878e53329ba3f9e2edde95a14581268b1  cluster         pod imageID, ob/shippingservice
+docker.io/library/redis                                         7.2.3-alpine            sha256:090276da2603db19b154602c374f505d94c10ea57e9749fc3e68e955284bf0fd  cluster         pod imageID, ob/redis-cart
+docker.io/library/busybox                                       1.37.0                  sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec  cluster         pod imageID, ob/loadgenerator init frontend-check and observability/otel-collector filereader (same digest)
+
+# collector (manifests/collector/deployment.yaml)
+docker.io/otel/opentelemetry-collector-contrib                  0.165.0                 sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea  cluster         pod imageID, observability/otel-collector
+
+# Istio 1.32.0 (helm/istiod.yaml, helm/istio-cni.yaml)
+docker.io/istio/pilot                                           1.32.0                  sha256:5383df363d976589a51ab438831f82e9b5303dfc42128f2fb1f493b3f6acca78  cluster         pod imageID, istio-system/istiod
+docker.io/istio/proxyv2                                         1.32.0                  sha256:b8d47c6d8d6e4b3fee7ae1e6f44339ec13091c24dc07f113a35efb0141a688d0  cluster         pod imageID, every ob pod's istio-validation and istio-proxy
+docker.io/istio/install-cni                                     1.32.0                  sha256:e37743a29f5cc2e37e823bbeaef3a2a62bbdf758e4db5d3ab2101450652f09ed  cluster         pod imageID, istio-system/istio-cni-node (3 nodes)
+
+# Prometheus chart 31.0.0 (helm/prometheus.yaml)
+quay.io/prometheus/prometheus                                   v3.16.0                 sha256:9332054523223e2ddc18d8101799d54a4a8d823b030c53216f063a6c117773cd  cluster         pod imageID, monitoring/prometheus-server
+quay.io/prometheus-operator/prometheus-config-reloader          v0.95.2                 sha256:cc74ddedad4ab1c49446971f6d51302ad4303d8660a2018af925c7f62c114304  cluster         pod imageID, monitoring/prometheus-server configmap-reload
+quay.io/prometheus/node-exporter                                v1.13.1                 sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7  cluster         pod imageID, monitoring/prometheus-node-exporter (3 nodes)
+
+# Chaos Mesh 2.8.8 (helm/chaos-mesh.yaml)
+ghcr.io/chaos-mesh/chaos-mesh                                   v2.8.8                  sha256:8d0cbda45236a51f8c1b572dd9abce990a086f3267ecd767a55b93ea57eb1595  cluster         pod imageID, chaos-mesh/chaos-controller-manager
+ghcr.io/chaos-mesh/chaos-daemon                                 v2.8.8                  sha256:adbc4fb417ff425a449e904de582acaf72a7add0b465ee1e0545f9be94564443  cluster         pod imageID, chaos-mesh/chaos-daemon (3 nodes)
+ghcr.io/chaos-mesh/chaos-coredns                                v0.2.8                  sha256:38bfdf5e37749a097873d226351013c34ba74174a8ddcfbe2871ec952af2d7b3  cluster         pod imageID, chaos-mesh/chaos-dns-server (chart default dnsServer.create=true)
+
+# k3s v1.37.2+k3s1 system images: set by k3s itself, not by any Track B file; recorded and checked
+docker.io/rancher/mirrored-coredns-coredns                      1.14.7                  sha256:7efd3c635b03efd68c4e8398fc45f0d993d0e9ab016f72c1cefb0fd6d01aa286  cluster         pod imageID, kube-system/coredns (k3s-bundled)
+docker.io/rancher/klipper-helm                                  v0.13.3-build20261021   sha256:391ec9f4824d631c49b52c1e3d10e4a2ced37a784afd75852e34bb2a6c7309b1  cluster         pod imageID, kube-system/helm-install-gateway-api-crd (k3s-bundled)
+docker.io/rancher/local-path-provisioner                        v0.0.37                 sha256:e757967a5ec338f6a9b371c5a9688bedaa8c3578ea3dd4db329ea0084be0a86f  cluster         pod imageID, kube-system/local-path-provisioner (k3s-bundled)
+docker.io/rancher/mirrored-metrics-server                       v0.9.0                  sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0  cluster         pod imageID, kube-system/metrics-server (k3s-bundled)
+
+# k3d cluster containers on the worker (k3d/cluster.yaml keeps the tag; see NOTES.md)
+docker.io/rancher/k3s                                           v1.37.2-k3s1            sha256:21ea6e0fac4e3930c2ce8aa40ddd41a8b18cb3e9a0222c030dc005e7e88c4332  node-container  docker image inspect (RepoDigests rancher/k3s@sha256:21ea6e0f..., OCI index); k3d-trackb-server-0, -agent-0, -agent-1
+ghcr.io/k3d-io/k3d-proxy                                        5.7.5                   sha256:6466619f9f2b34273e927f96e5d606c485c5803aaa8033193793b5d8137aba9e  node-container  docker images --digests; k3d-trackb-serverlb (set by k3d v5.7.5)
+ghcr.io/k3d-io/k3d-tools                                        5.7.5                   sha256:8fd90589b174d31be76d9504ea37ea5675cf3a0d5ea252a1573cab390e14415b  reference       docker images --digests; used by `k3d image import` only (set by k3d v5.7.5)
+
+# Test image trackb/otlp-sender:0.2.0: built locally by scripts/24-test-image.sh, never pushed, so
+# no registry digest exists. Recorded as built on 2026-11-29T05:13:12Z:
+#   worker docker (containerd store): OCI index sha256:5b5a5c26...; inside the k3d nodes (after
+#   `k3d image import`): image ID (config digest) sha256:f3026fba..., the same on all three nodes.
+# Rebuild: scripts/24-test-image.sh (FROM the python base pinned below, pip pins SENDER_PIP in
+# versions.lock; the full pip freeze is out/sender-pip-freeze.txt). Layer diff_ids 1-4 equal the
+# python base below; 5 = pip layer sha256:6cc5d8d8..., 6 = probe.py sha256:f836abe0... . A rebuild
+# without the buildkit cache gives a new image ID (layer timestamps, unpinned transitive pip
+# deps), so check_digests.sh fails until these two lines are updated: that is the rebuild check.
+docker.io/trackb/otlp-sender                                    0.2.0                   sha256:f3026fba3781eedaa1d9e8c84978fd2576a194e39ccbd97d54c5e562968843ae  k3d-node-image  crictl inspecti in k3d-trackb-server-0/-agent-0/-agent-1 (no repoDigests: local import)
+docker.io/trackb/otlp-sender                                    0.2.0                   sha256:5b5a5c26e9ba5cda9cc59fb657ab0467c4f86377a0170506d316e64181ff34a1  docker-host     docker image inspect .Descriptor (local OCI index, not a registry digest)
+
+# python base of the test image (SENDER_BASE_IMAGE); pinned by scripts/24-test-image.sh from this line.
+# The tag is no longer in the worker's docker (pruned), so the digest is today's registry index
+# (docker buildx imagetools inspect, 2026-11-29; amd64 manifest sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217,
+# created 2026-11-24, i.e. before the 0.2.0 build); its amd64 diff_ids equal layers 1-4 of trackb/otlp-sender:0.2.0,
+# so it is the base that build used.
+docker.io/library/python                                        3.12.16-slim            sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016  reference       registry index (imagetools inspect) + diff_id match with trackb/otlp-sender:0.2.0

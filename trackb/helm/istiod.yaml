@@ -1,12 +1,20 @@
 # istiod 1.32.0, sidecar mode, with istio-cni.
 global:
   platform: k3s          # see helm/istio-cni.yaml
+  # Images pinned by digest (digests.lock, post-build review fix 8). A value containing "/" is used
+  # as the full image reference by the chart and by the injection template, so tag + digest stay
+  # together. The injected istio-proxy and istio-validation containers change only when an `ob` pod
+  # is re-created after the next up.sh / 21-istio.sh; nothing was re-applied when this was added.
+  proxy_init:
+    image: docker.io/istio/proxyv2:1.32.0@sha256:b8d47c6d8d6e4b3fee7ae1e6f44339ec13091c24dc07f113a35efb0141a688d0
   proxy:
+    image: docker.io/istio/proxyv2:1.32.0@sha256:b8d47c6d8d6e4b3fee7ae1e6f44339ec13091c24dc07f113a35efb0141a688d0
     # PSS restricted wants a seccomp profile on every container; set it on the injected
     # sidecar and validation containers too (the OB pods also get a pod-level RuntimeDefault)
     seccompProfile:
       type: RuntimeDefault
 pilot:
+  image: docker.io/istio/pilot:1.32.0@sha256:5383df363d976589a51ab438831f82e9b5303dfc42128f2fb1f493b3f6acca78
   cni:
     enabled: true        # inject istio-validation instead of the privileged istio-init
 meshConfig:
