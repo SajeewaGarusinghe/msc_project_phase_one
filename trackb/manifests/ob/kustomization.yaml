@@ -1,0 +1,17 @@
+# Online Boutique v0.9.0 for Track B: the vendored upstream release manifest (sha256 in
+# upstream/SHA256SUMS) plus the patches below. Apply with `kubectl apply -k`.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ob
+resources:
+  - upstream/ob-v0.9.0-kubernetes-manifests.yaml
+images:
+  # the two images upstream v0.9.0 leaves floating (versions.lock)
+  - name: redis
+    newTag: 7.2.3-alpine
+  - name: busybox
+    newTag: 1.37.0
+patches:
+  - path: patch-all-pods.yaml
+    target: {kind: Deployment}
+  - path: patch-per-deployment.yaml

@@ -1,0 +1,72 @@
+# prometheus-community/prometheus 31.0.0 (Prometheus v3.16.0) in namespace `monitoring`.
+# Required change 4: no Pushgateway, no alertmanager, no admin API (the chart only passes
+# --web.enable-admin-api if it is listed in server.extraFlags; it is not, and G1-T3b checks it).
+# D5: 15 s scrape, matching RE2-OB's texture.
+alertmanager:
+  enabled: false
+prometheus-pushgateway:
+  enabled: false
+kube-state-metrics:
+  enabled: false         # not part of RE2-OB's metric set
+prometheus-node-exporter:
+  enabled: false         # not part of RE2-OB's metric set
+server:
+  global:
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    evaluation_interval: 15s
+  retention: 15d
+  persistentVolume:
+    enabled: true
+    size: 8Gi
+  securityContext:
+    runAsUser: 65534
+    runAsNonRoot: true
+    runAsGroup: 65534
+    fsGroup: 65534
+    seccompProfile: {type: RuntimeDefault}
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    capabilities: {drop: [ALL]}
+# Scrape jobs. Chart 31.x builds scrape_configs from the `scrapeConfigs` map. The default
+# jobs that discover targets from workload annotations (pods, service endpoints, services) and
+# the pushgateway job are disabled, so nothing a workload annotates can make Prometheus scrape
+# it. Kept from the chart: `prometheus` (self) and `kubernetes-nodes-cadvisor` (kubelet
+# :10250/metrics/cadvisor, the container_* series).
+scrapeConfigs:
+  kubernetes-api-servers: {enabled: false}
+  kubernetes-nodes: {enabled: false}
+  kubernetes-service-endpoints: {enabled: false}
+  kubernetes-service-endpoints-slow: {enabled: false}
+  prometheus-pushgateway: {enabled: false}
+  kubernetes-services: {enabled: false}
+  kubernetes-pods: {enabled: false}
+  kubernetes-pods-slow: {enabled: false}
+
+  # Istio sidecars: pilot-agent's endpoint :15020/stats/prometheus (Envoy stats; app-metrics
+  # merge is off). One target per pod: the istio-proxy container's http-envoy-prom port is
+  # the selector, and the address is rewritten to <podIP>:15020.
+  envoy-stats:
+    metrics_path: /stats/prometheus
+    kubernetes_sd_configs:
+      - role: pod
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_container_port_name]
+        action: keep
+        regex: istio-proxy;http-envoy-prom
+      - source_labels: [__meta_kubernetes_pod_ip]
+        action: replace
+        regex: (.+)
+        replacement: $1:15020
+        target_label: __address__
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        target_label: app
+
+  # the collector's own telemetry (otelcol_receiver_refused_spans etc., review D3)
+  otel-collector:
+    static_configs:
+      - targets: [otel-collector.observability.svc:8888]

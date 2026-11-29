@@ -1,0 +1,10 @@
+# Mesh-wide mTLS STRICT (decision D1): sidecar-to-sidecar traffic must be mutually
+# authenticated, so the source labels on Istio's metrics are authenticated identities.
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: istio-system
+spec:
+  mtls:
+    mode: STRICT

@@ -1,0 +1,31 @@
+# Default-deny ingress for the whole namespace, then: OTLP/gRPC 4317 only from namespace `ob`,
+# and the collector's own metrics 8888 only from `monitoring`.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: observability
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: collector-ingress
+  namespace: observability
+spec:
+  podSelector:
+    matchLabels: {app: otel-collector}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: ob}
+      ports:
+        - {protocol: TCP, port: 4317}
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: monitoring}
+      ports:
+        - {protocol: TCP, port: 8888}

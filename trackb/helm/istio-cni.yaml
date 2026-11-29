@@ -1,0 +1,11 @@
+# istio-cni 1.32.0 (sidecar mode). The CNI node agent sets up the pod traffic redirection, so
+# application pods need no istio-init container with NET_ADMIN/NET_RAW. That is what lets
+# namespace `ob` enforce Pod Security "restricted" (required change 3, decision D1).
+global:
+  # k3s, not k3d: Istio 1.32's k3d profile still puts the plugin in /bin, but k3s 1.37's
+  # containerd looks in /var/lib/rancher/k3s/data/cni, which is what the k3s profile uses
+  # (k3d nodes are k3s containers). See NOTES.md.
+  platform: k3s
+cni:
+  ambient:
+    enabled: false       # sidecar mode, not ambient

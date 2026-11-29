@@ -1,0 +1,14 @@
+# istiod 1.32.0, sidecar mode, with istio-cni.
+global:
+  platform: k3s          # see helm/istio-cni.yaml
+  proxy:
+    # PSS restricted wants a seccomp profile on every container; set it on the injected
+    # sidecar and validation containers too (the OB pods also get a pod-level RuntimeDefault)
+    seccompProfile:
+      type: RuntimeDefault
+pilot:
+  cni:
+    enabled: true        # inject istio-validation instead of the privileged istio-init
+meshConfig:
+  enableTracing: false          # Envoy writes no spans: the SDK is the only span writer
+  enablePrometheusMerge: false  # required change 4: no app-metrics merge into the Envoy endpoint

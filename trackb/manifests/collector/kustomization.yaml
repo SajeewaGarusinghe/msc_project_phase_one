@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - rbac.yaml
+  - deployment.yaml
+  - networkpolicy.yaml
+configMapGenerator:
+  # hashed name: a config change rolls the Deployment
+  - name: otel-collector-config
+    namespace: observability
+    files: [config.yaml]

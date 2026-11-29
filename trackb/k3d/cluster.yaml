@@ -1,0 +1,30 @@
+# k3d cluster for Track B. Created and deleted only through terraform/ (scripts/10-cluster-up.sh).
+# The image is set explicitly: k3d v5.7.5's default k3s (v1.30.6) is end-of-life (decision D1).
+apiVersion: k3d.io/v1alpha5
+kind: Simple
+metadata:
+  name: trackb
+servers: 1
+agents: 2
+image: rancher/k3s:v1.37.2-k3s1        # keep in step with K3S_IMAGE in versions.lock
+options:
+  k3d:
+    wait: true
+    timeout: "300s"
+  k3s:
+    extraArgs:
+      # traefik is not used; the frontend is reached in-cluster and by port-forward
+      - arg: --disable=traefik
+        nodeFilters: [server:*]
+      # ServiceLB (klipper-lb) needs the legacy iptables `filter` table, which this host's kernel
+      # does not provide, so its svclb pods crash-loop. Nothing needs it: the load generator
+      # reaches frontend-external through its ClusterIP (the LoadBalancer stays <pending>).
+      - arg: --disable=servicelb
+        nodeFilters: [server:*]
+      # required change 5: k3s's default ~10 MiB container log rotation would truncate
+      # 24 min of Online Boutique logs; RE2-OB cases carry ~174k log lines
+      - arg: --kubelet-arg=container-log-max-size=200Mi
+        nodeFilters: [server:*, agent:*]
+  kubeconfig:
+    updateDefaultKubeconfig: true
+    switchCurrentContext: false

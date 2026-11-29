@@ -1,0 +1,6 @@
+# terraform state lives on the worker only
+terraform/.terraform/
+terraform/.terraform.lock.hcl
+terraform/terraform.tfstate*
+# run outputs (digests, test JSON, captures)
+out/

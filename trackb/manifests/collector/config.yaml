@@ -1,0 +1,51 @@
+# OTel collector contrib 0.165.0: the secured gateway (plan section 4 with required change 1).
+#
+# The sender of every batch is decided by the collector from the TCP connection, never by the
+# client: identity attributes the client pre-sets are deleted first, because k8s_attributes keeps
+# any non-empty value already present (processor.go setResourceAttribute, checked at v0.165.0
+# by the senior review). The claimed service.name is kept as provrca.claimed_service.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317        # OTLP/HTTP is deliberately not enabled
+processors:
+  transform/strip:
+    error_mode: propagate
+    trace_statements:
+      - 'delete_matching_keys(resource.attributes, "^(k8s\\.|provrca\\.)")'
+  k8s_attributes:                     # "k8sattributes" is a deprecated alias in 0.165.0
+    auth_type: serviceAccount
+    passthrough: false
+    pod_association:
+      - sources:
+          - from: connection           # connection only, never a resource attribute
+    extract:
+      metadata: [k8s.deployment.name, k8s.pod.name, k8s.pod.uid, k8s.namespace.name]
+  transform/sender:
+    error_mode: propagate
+    trace_statements:
+      - 'set(resource.attributes["provrca.claimed_service"], resource.attributes["service.name"])'
+      - 'set(resource.attributes["provrca.sender"], resource.attributes["k8s.deployment.name"]) where resource.attributes["k8s.deployment.name"] != nil'
+      - 'set(resource.attributes["provrca.sender"], "UNATTRIBUTED") where resource.attributes["k8s.deployment.name"] == nil'
+  batch:
+    timeout: 5s                       # after k8s_attributes: batching drops the client context
+exporters:
+  file:
+    path: /data/otlp-traces.jsonl     # OTLP/JSON, one ExportTraceServiceRequest per line
+service:
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [transform/strip, k8s_attributes, transform/sender, batch]
+      exporters: [file]

@@ -1,0 +1,224 @@
+# Per-deployment tracing environment (replaces the spike's `kubectl set env`).
+# OTEL_SERVICE_NAME uses RE2-OB's names: the frontend deployment reports as "frontendservice".
+# The container securityContext is restated (upstream v0.9.0 already sets it) so the overlay,
+# not the upstream file, is what guarantees it (required change 3).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: adservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "adservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cartservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "cartservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkoutservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "checkoutservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: currencyservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "currencyservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: emailservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "emailservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: paymentservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "paymentservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: productcatalogservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "productcatalogservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: recommendationservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "recommendationservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shippingservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "shippingservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "frontendservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loadgenerator
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: frontend-check
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: FRONTEND_ADDR, value: "frontend-external:80"}
+      containers:
+        - name: main
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: FRONTEND_ADDR, value: "frontend-external:80"}
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "loadgenerator"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-cart
+spec:
+  template:
+    spec:
+      containers:
+        - name: redis
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}

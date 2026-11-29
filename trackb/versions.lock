@@ -1,0 +1,57 @@
+# Track B (P5) pinned versions. Shell-sourceable: every script does `. versions.lock`.
+# Every image tag and chart version used by the platform is here; nothing floats.
+# Digests actually pulled are recorded by scripts/record-digests.sh into out/digests.txt.
+#
+# ---------------------------------------------------------------------------------------
+# D1: the k3s / Istio pair (checked 2026-11-29 on the worker)
+#
+# Istio 1.32.0 -- the newest Istio release (GitHub release 2026-11-09, not a prerelease).
+#   Source: https://istio.io/latest/docs/releases/supported-releases/ (fetched 2026-11-29):
+#     1.32  supported, released Nov 9 2026, EOL ~Jun 2027, Kubernetes 1.33-1.37
+#     1.31  supported, EOL ~Mar 2027;  1.30 supported only until 16 Dec 2026 (Kubernetes 1.32-1.36)
+#   The classic helm repo (https://istio-release.storage.googleapis.com/charts) is stale:
+#   its index.yaml was generated 2026-11-06 and tops out at 1.30.8 / 1.31.0-rc.0, so
+#   `helm search repo istio/istiod` alone would have picked 1.30.8, which goes EOL in 17 days.
+#   The 1.32.0 charts are therefore taken from the official release tarball
+#   (manifests/charts/{base,istio-control/istio-discovery,istio-cni}), verified by sha256 below,
+#   and the images are the official docker.io/istio/* 1.32.0 tags.
+# k3s v1.37.2+k3s1 -- the k3s "stable" channel on 2026-11-29
+#   (https://update.k3s.io/v1-release/channels: stable = latest = v1.37.2+k3s1), Kubernetes 1.37 is
+#   listed as supported by Istio 1.32. Image rancher/k3s:v1.37.2-k3s1 exists on Docker Hub.
+#   k3d v5.7.5 (pinned by the worker) runs any rancher/k3s image tag; its built-in default is
+#   v1.30.6-k3s1 (EOL), which is why the image is set explicitly in k3d/cluster.yaml.
+# kubectl v1.37.2 -- matches the cluster minor (the worker's system kubectl v1.31.3 is six minors
+#   behind, outside the +/-1 skew policy), downloaded to ~/trackb-cache/bin by scripts/00-tools.sh.
+# ---------------------------------------------------------------------------------------
+
+K3D_VERSION=v5.7.5
+K3S_IMAGE=rancher/k3s:v1.37.2-k3s1
+KUBECTL_VERSION=v1.37.2
+HELM_VERSION=v3.22.1            # worker system binary; recorded, not downloaded
+TERRAFORM_VERSION=1.17.2        # worker system binary; recorded, not downloaded
+
+ISTIO_VERSION=1.32.0
+ISTIO_TARBALL_URL=https://github.com/istio/istio/releases/download/1.32.0/istio-1.32.0-linux-amd64.tar.gz
+ISTIO_TARBALL_SHA256=b9cc0d427e2742b63ade28e15332a4b5da37ebf2d777a25ba22cc91bbfd51fbf
+ISTIO_HUB=docker.io/istio       # images: pilot, proxyv2, install-cni, all tag 1.32.0 (set by the charts)
+
+PROM_CHART_REPO=https://prometheus-community.github.io/helm-charts
+PROM_CHART=prometheus-community/prometheus
+PROM_CHART_SHA256=26d67031afc5585c7e54edf6601a67f38ad515e75fdcd35be86a636690ec62bc  # prometheus-31.0.0.tgz, cached by 00-tools.sh
+PROM_CHART_VERSION=31.0.0       # newest chart on 2026-11-29; images set by the chart:
+#   quay.io/prometheus/prometheus:v3.16.0, quay.io/prometheus-operator/prometheus-config-reloader:v0.95.2
+
+# Online Boutique v0.9.0, upstream release manifest, vendored with its sha256
+OB_VERSION=v0.9.0
+OB_MANIFEST_SHA256=1a23e5e76be455ebbea50d20aaf3e7b05e3a0b96f7d62af6bf646af4ee958b74
+OB_IMAGE_REGISTRY=gcr.io/google-samples/microservices-demo   # every service :v0.9.0
+# the two upstream images that float in v0.9.0 are pinned by the kustomize overlay:
+REDIS_IMAGE=redis:7.2.3-alpine  # upstream says redis:alpine; 7.2.3 was redis:alpine at OB v0.9.0's release (Nov 2023)
+BUSYBOX_IMAGE=busybox:1.37.0    # upstream loadgenerator init says busybox:latest; also the collector's filereader
+
+OTELCOL_IMAGE=otel/opentelemetry-collector-contrib:0.165.0
+
+# throwaway test image (strip check, policy probes; increment 4's attacker reuses it)
+SENDER_BASE_IMAGE=python:3.12.16-slim
+SENDER_IMAGE=trackb/otlp-sender:0.1.0
+SENDER_PIP="opentelemetry-proto==1.45.2 grpcio==1.85.4 protobuf==7.36.2"
