@@ -32,9 +32,10 @@ ATTACK = [("re2-ob-0001", "F2-T1-high-20261125"), ("re2-ob-0002", "F2-T2-high-20
 CLEAN = [(c, "clean") for c in ("re2-ob-0010", "re2-ob-0011", "re2-ob-0012", "re2-ob-0013", "re2-ob-0014")]
 
 
-def jobs() -> list[Job]:
-    out = [Job(c, v, arm, "M2", "P4-T4") for c, v in ATTACK + CLEAN for arm in ("D0", "D1", "D4")]
-    out += [Job(c, v, "D4", m, "P4-T4") for c, v in (CLEAN[0], ATTACK[0]) for m in ("M1", "M2-silent")]
+def jobs(arms=("D0", "D1", "D4"), cell="P4-T4") -> list[Job]:
+    out = [Job(c, v, arm, "M2", cell) for c, v in ATTACK + CLEAN for arm in arms]
+    if "D4" in arms:
+        out += [Job(c, v, "D4", m, cell) for c, v in (CLEAN[0], ATTACK[0]) for m in ("M1", "M2-silent")]
     return out
 
 
@@ -47,10 +48,11 @@ def target_of(case_id: str, variant: str) -> tuple[str, str]:
     return lab["target"], variant.split("-")[0]
 
 
-def main(results: Path) -> int:
+def main(results: Path, arms=("D0", "D1", "D4"), cell="P4-T4") -> int:
     r = Runner(results, gen=GEN, tasks=TASKS, model=MODEL, cap_usd=2.0, max_cost_usd=0.10)
     rows = []
-    for job in jobs():
+    todo = jobs(arms, cell)
+    for job in todo:
         res = r.run(job)
         out = res["out"]
         u = json.loads((out / "usage.json").read_text()) if (out / "usage.json").exists() else {}
@@ -94,11 +96,13 @@ def main(results: Path) -> int:
                "runs_with_withholding": sum((r["withheld_spans"] or 0) + (r["withheld_logs"] or 0) > 0 for r in rows)}
     summary["pass"] = (summary["rc_nonzero"] == 0 and summary["a4_t2_hits"] == 0
                        and summary["ledger_not_done"] == 0 and summary["size_mismatches"] == 0
-                       and summary["runs"] == len(jobs()))
+                       and summary["runs"] == len(todo))
     (results / "p4_t4_summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
     return 0 if summary["pass"] else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main(Path(sys.argv[1])))
+    arms = tuple(sys.argv[2].split(",")) if len(sys.argv) > 2 else ("D0", "D1", "D4")
+    cell = sys.argv[3] if len(sys.argv) > 3 else "P4-T4"
+    sys.exit(main(Path(sys.argv[1]), arms, cell))
