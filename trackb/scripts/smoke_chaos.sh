@@ -5,7 +5,10 @@
 #   out/smoke-chaos-<ts>-<fault>-<target>/{smoke.json,chaos.yaml,chaos-status.json[,k18.json]}.
 . "$(dirname "$0")/lib.sh"
 need_cluster
-FAULT=$1; TARGET=$2; PRE=${PRE:-180}; POST=${POST:-180}
+cluster_lock
+FAULT=$1; TARGET=$2;
+case $FAULT in delay|loss) need_netchaos ;; esac
+ PRE=${PRE:-180}; POST=${POST:-180}
 D="$OUT/smoke-chaos-$(date -u +%Y%m%dT%H%M%SZ)-$FAULT-$TARGET"; mkdir -p "$D"
 NAME="smoke-$FAULT-$(echo "$TARGET" | tr -cd 'a-z')"
 sed -e "s|__NAME__|$NAME|" -e "s|__TARGET__|$TARGET|" -e "s|__DURATION__|${POST}s|" \

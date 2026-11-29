@@ -22,6 +22,15 @@ helm_unstick() {
   case "$st" in pending-*) echo "release $1 is $st; uninstalling" >&2
     helm --kube-context "$CTX" -n "$2" uninstall "$1" --wait ;; esac
 }
+need_netchaos() {   # Chaos Mesh NetworkChaos recovers through legacy iptables; on this nftables host the
+  # k3d nodes cannot load the module themselves, so without it a delay/loss is applied and never
+  # removed (29 Nov). Load once per boot on the host: sudo modprobe -a ip_tables iptable_filter iptable_mangle
+  lsmod | grep -q '^ip_tables ' || { echo "host lacks ip_tables: NetworkChaos could not be recovered; refusing" >&2; exit 78; }
+}
+cluster_lock() {   # one cluster-changing run at a time (29 Nov: two pipelines collided on one chaos object)
+  mkdir -p "$OUT"; exec 8>"$OUT/.cluster.lock"
+  flock -n 8 || { echo "cluster busy: another capture or smoke check holds $OUT/.cluster.lock" >&2; exit 75; }
+}
 need_cluster() {
   k3d cluster list -o json | python3 -c "import json,sys; sys.exit(0 if any(c['name']=='$CLUSTER' for c in json.load(sys.stdin)) else 1)" \
     || { echo "cluster $CLUSTER does not exist" >&2; exit 1; }

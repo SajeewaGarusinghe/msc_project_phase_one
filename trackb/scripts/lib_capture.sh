@@ -5,7 +5,7 @@
 #   stress_inject    run in the background at INJECT (may sleep and act several times)
 #   stress_teardown  after the log export (restores the normal deployment)
 # A hook records what it did with `stress_note ACTION [json-details]` (stress-actions.jsonl).
-# FOLLOW_LOGS=1 follows every container's log live (`kubectl logs -f`), including pods created
+# FOLLOW_LOGS=1 (the default since 29 Nov; 0 turns it off) follows every container's log live (`kubectl logs -f`), including pods created
 # during the capture, so streams of pods deleted during the window survive.
 # Writes RAW=$OUT/capture-<ts>/ with window.json; prints its path.
 
@@ -42,6 +42,7 @@ PY
 }
 
 run_capture() {
+  cluster_lock
   PRE=${PRE:-720}; POST=${POST:-720}
   RAW=${RAW:-$OUT/capture-$(date -u +%Y%m%dT%H%M%SZ)}; mkdir -p "$RAW/logs"
   log "removing attacker-pod / probes so the capture is clean"
@@ -84,7 +85,7 @@ run_capture() {
   k -n ob get pods -o json > "$RAW/pods-start.json"
   cp "$RAW/pods-start.json" "$RAW/pods-seen.json"
   local FOLLOW=""
-  if [ "${FOLLOW_LOGS:-0}" = 1 ]; then
+  if [ "${FOLLOW_LOGS:-1}" = 1 ]; then
     mkdir -p "$RAW/logs-follow"
     _follow_all "$(date -u -d @"$START" +%Y-%m-%dT%H:%M:%SZ)" & FOLLOW=$!
   fi
@@ -116,8 +117,22 @@ PY
     touch "$RAW/.stop-follow"; wait "$FOLLOW" 2>/dev/null || true
     xargs -r kill < "$RAW/.follow-pids" 2>/dev/null || true
     # a stream of a pod that no longer exists is taken from its follower
+    # and a live stream replaces the post-hoc read when it holds more lines: kubelet rotation
+    # (container-log-max-size) can drop the start of a busy sidecar's log before the post-hoc
+    # read (G2-T1b agent, 29 Nov: frontend sidecar began 836 s late). Both copies are kept.
+    mkdir -p "$RAW/logs-posthoc"
+    printf 'stream\tsource\tposthoc_lines\tfollow_lines\n' > "$RAW/log-sources.tsv"
     for f in "$RAW"/logs-follow/*.log; do
-      b=$(basename "$f"); [ -e "$RAW/logs/$b" ] || cp "$f" "$RAW/logs/$b"
+      b=$(basename "$f"); nf=$(wc -l < "$f")
+      if [ ! -e "$RAW/logs/$b" ]; then
+        cp "$f" "$RAW/logs/$b"; printf '%s\tfollow(pod gone)\t-\t%s\n' "$b" "$nf" >> "$RAW/log-sources.tsv"
+      else
+        np=$(wc -l < "$RAW/logs/$b")
+        if [ "$nf" -gt "$np" ]; then
+          cp "$RAW/logs/$b" "$RAW/logs-posthoc/$b"; cp "$f" "$RAW/logs/$b"; src=follow
+        else src=posthoc; fi
+        printf '%s\t%s\t%s\t%s\n' "$b" "$src" "$np" "$nf" >> "$RAW/log-sources.tsv"
+      fi
     done
     python3 - "$RAW" <<'PY'
 import json, sys, pathlib
