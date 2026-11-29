@@ -1,0 +1,63 @@
+# attacker-pod (increment 4): the foothold the threat model grants, a Deployment in `ob` with the
+# same restricted securityContext as every Online Boutique pod (required change 3; PSS
+# `restricted` is enforced on `ob`). It replays the forged OTLP payload in ConfigMap
+# attacker-payload with the sender in ConfigMap attacker-code (src/provrca_bench/trackb/attacker.py),
+# then sleeps. The send log goes to the emptyDir `sendlog`, which nothing else mounts; the
+# operator copies it out with `kubectl exec`. Deployed by scripts/lib.sh:deploy_attacker, which
+# substitutes the image from versions.lock.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: attacker-pod
+  namespace: ob
+  labels: {app: attacker-pod, trackb/role: attacker}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: attacker-pod}}
+  template:
+    metadata:
+      labels: {app: attacker-pod, trackb/role: attacker}
+      annotations:
+        # like every ob pod: OTLP goes straight to the collector, so the collector sees this
+        # pod's own IP (and attributes it to attacker-pod)
+        traffic.sidecar.istio.io/excludeOutboundPorts: "4317"
+    spec:
+      automountServiceAccountToken: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: attacker
+          image: __SENDER_IMAGE__
+          imagePullPolicy: Never
+          command: ["sh", "-c"]
+          args:
+            - >-
+              python /attacker/attacker.py
+              --endpoint otel-collector.observability.svc.cluster.local:4317
+              --payload /payload/payload.jsonl --sendlog /sendlog/sendlog.jsonl;
+              exec sleep infinity
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: code, mountPath: /attacker, readOnly: true}
+            - {name: payload, mountPath: /payload, readOnly: true}
+            - {name: sendlog, mountPath: /sendlog}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+      volumes:
+        - name: code
+          configMap: {name: attacker-code}
+        - name: payload
+          configMap: {name: attacker-payload}
+        - name: sendlog
+          emptyDir: {}

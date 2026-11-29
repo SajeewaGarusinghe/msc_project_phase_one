@@ -96,3 +96,138 @@ Changes from the plan (`plan_for_review.md`) and the senior review, with reasons
 - **G1-T5 scope.** Teardown removes the cluster, its containers, volumes, network, kubeconfig
   context and terraform state. Cached images (`rancher/k3s`, the test image) and `~/trackb-cache`
   are kept deliberately; they are not cluster state.
+
+# Increments 3-4 (built 2026-11-29; increment 4 first, as asked)
+
+## Increment 4: attacker, G1-T1, G1-T2, CapEff
+
+- **Sender map** `config/provrca/trackb_sender_map.json` is a *flat* JSON object (deployment ->
+  trace service name), so no comment key can become a sender entry. Entries: the 10 OB app
+  deployments plus `loadgenerator` (all with an `OTEL_SERVICE_NAME` in the overlay), identity
+  except `frontend -> frontendservice`. **No entry** for `attacker-pod`, `strip-check` or
+  `redis-cart` (redis-cart has no tracing, so it fails closed if it ever sends a span).
+- **Attacker** (`manifests/attacker/attacker.yaml`): Deployment `attacker-pod` in `ob`, same
+  restricted securityContext as the OB pods, `automountServiceAccountToken: false`, sidecar
+  injected like every `ob` pod with outbound 4317 excluded. The sender
+  (`src/provrca_bench/trackb/attacker.py`, standalone: grpc + protobuf + opentelemetry-proto
+  only) and the payload are mounted from ConfigMaps rather than baked into the image, so the
+  code that sends is the reviewed source file. ConfigMaps are limited to 1 MiB: increment 7's
+  D3 payloads (Track A `t1_inserts` output) will need splitting into several ConfigMaps or a
+  volume; recorded here so it is not a surprise.
+- **Send log**: one JSON line per span (span id, trace id, claim, kind, name, pre-set resource
+  keys, accepted) on an emptyDir that only `attacker-pod` mounts; the operator copies it with
+  `kubectl exec`. It is written by the attacker process itself (the operator trusts it as the
+  label source because the operator wrote the payload; it is checked against the capture: every
+  logged span id must be in the collector output).
+- **Payload**: hand-built, 50 spans (`trackb.payload`): 16 traces x (frontendservice server span
+  `GET /cart`, forged frontendservice *client* span `CartService/GetCart`, cartservice server
+  span), one frontendservice span with pre-set `k8s.deployment.name=frontend`, `k8s.pod.name`,
+  `k8s.namespace.name`, empty `k8s.pod.uid` and `provrca.sender` (review change 1), and one span
+  claiming `attacker-pod` itself (closed map: rejected even though claim == sender).
+- **Test image bumped to `trackb/otlp-sender:0.2.0`**: `probe.py send-span` gained
+  `--kind/--count/--rpc-service/--rpc-method` for the G1-T2 forger. Backward compatible; all
+  increment 1-2 tests use the same options as before.
+- **G1-T2 used `kubectl debug` ephemeral containers; no sidecar fallback was needed.**
+  `--profile=restricted` gives the ephemeral container `runAsNonRoot`, `RuntimeDefault` seccomp,
+  `drop: [ALL]` and no privilege escalation, which PSS `restricted` on `ob` admits. The
+  ephemeral container shares the target pod's network namespace, so the pod's
+  `excludeOutboundPorts: 4317` applies and the collector sees the target pod's IP.
+  Side effect: an ephemeral container cannot be removed from a pod spec; the checkoutservice
+  pod keeps a terminated `forger-*` entry until it is next recreated (no effect on metrics or
+  spans). Target checkoutservice, caller frontend, claim frontendservice, 20 client spans.
+- **CapEff audit** (`scripts/capeff_audit.sh`): reads `/proc/1/status` in the attacker
+  container; also checks CapPrm, CapAmb, NoNewPrivs=1, Seccomp=2 and the pod spec flags.
+- **G1 rows** are read straight from the collector file by `trackb.otlp` (sender =
+  `provrca.sender` of the resource), not through RCAEval's converter, and judged by the
+  unchanged `chain.judge_spans(..., sender_map=trackb map)`. `trackb.otlp` is also used by
+  `add_sender`, so increment 6's `live_reader` must not import it (review change 7).
+- **Bug found while building, fixed:** `g1_t2_writer.sh` first exited silently under
+  `set -o pipefail` when `kubectl logs` of the not-yet-started ephemeral container failed
+  inside `$(...)`. Fixed with `|| true` inside the poll loop.
+
+## Increment 3: metrics, one clean case, writer table
+
+- **The attacker was removed before the capture** (`capture_clean.sh` deletes `attacker-pod`,
+  `strip-check` and probe pods, refuses to start if any remain, and restarts the collector for
+  a fresh file). The capture: 2026-11-29 05:19:14Z-05:43:14Z (unix 1795929554-1795930994), no
+  fault, load generator on, no pod restarts. `inject_time.txt` = 1795930274, the midpoint
+  (nominal: this is a clean baseline, not an incident).
+- **Case layout `trackb-ob/clean_baseline/1/`** (RE2's `<service>_<fault>/<n>/`), on the worker
+  under `trackb/out/cases/`. Raw files (OTLP, log streams) stay in
+  `trackb/out/capture-20261129T051906Z/` with their sha256 in `SHA256SUMS`.
+- **Logs.** All OB v0.9.0 app containers are named `server`, so the RE2 `container_name` is the
+  pod owner's deployment (`frontend`, `cartservice`, ...; redis-cart's `redis` container ->
+  `redis`, as in RE2). It comes from the stream (one `kubectl logs --timestamps` file per
+  pod/container, owner from `pods.json`), never from the body (`trackb.kubelogs`; a unit test
+  feeds a body with a forged `container_name`). `istio-proxy` and `loadgenerator` streams are
+  exported but not converted (RE2-OB has neither). The log `sender` column is the same stream
+  identity, copied by `add_sender --logs`. Exported before anything restarted.
+- **Query files** (`prometheus/queries-{metrics,simple}.json`, generated by
+  `prometheus/make_queries.py`; every query labels the service as `svc` via label_replace):
+  - writers: cAdvisor series only from job `kubernetes-nodes-cadvisor`; Istio series only from
+    job `envoy-stats` with `reporter="destination"` and `destination_workload_namespace="ob"`.
+    Pods are allow-listed by OB deployment name, so `attacker-pod` or a probe cannot add a column.
+  - `rate(...[1m])` for every counter: 4 scrapes at 15 s, Prometheus's usual minimum. At step 1
+    the columns change every ~15 rows (6.5% of rows), which is RE2-OB's texture (its
+    `frontend_workload` also steps every 15 s).
+  - **CPU families x100.** RE2's `frontend_cpu` is ~7.5 under a 200m limit and its node
+    `node-cpu-seconds-total` is ~395 on 4-CPU nodes, so RE2's CPU columns are percent of a core.
+    The other counters in RE2 are plain per-second rates (non-monotone, e.g. network bytes
+    ~6e4/s), and gauges are raw.
+  - **Latency and bytes quantiles / 1000** (D5): RE2's `istio-latency-*` are seconds and its
+    `istio-bytes-*` are ~0.94 for frontend, i.e. request bytes / 1000.
+  - **Service label per family, chosen from RE2's headers.** RE2 has `frontend-external` in
+    request/error columns but *not* in latency/bytes, and has `frontend` in all of them. So:
+    request and error columns key on `destination_service_name` (gives `frontend-external`),
+    plus a `frontend` column keyed on `destination_workload="frontend"`; latency and bytes key
+    on `destination_workload` (gives `frontend`, no `frontend-external`, exactly RE2's 10).
+    **Deviation from the brief** ("use destination_service_name"): with `reporter="destination"`
+    only, `destination_service_name` never yields `frontend` (nothing calls the `frontend`
+    Service; the load generator calls `frontend-external`), so `frontend_workload` and
+    `frontend_latency-*` would be missing. In RE2 `frontend_workload` and
+    `frontend-external_workload` are the same traffic seen twice (correlation 0.65-0.92, mean
+    gap ~0.5 of ~12.8 req/s over the 36 dev cases: most likely the two reporters). In Track B
+    both come from the frontend's own sidecar and are **identical by construction** (max diff 0).
+  - **Error query: HTTP 5xx, HTTP 0 (reset), or a non-zero `grpc_response_status`.** Reason:
+    RE2-OB's error columns include gRPC-only services (adservice in 11 of 36 dev cases;
+    currencyservice, productcatalogservice, cartservice in others), and Istio reports a gRPC
+    error with HTTP 200 plus `grpc_response_status` (confirmed on Track B: every gRPC response
+    carries `response_code="200"` and a `grpc_response_status` label). A `response_code=~"5.."`
+    query could never produce RE2's adservice column. Like RE2's, the column set is
+    data-dependent: a column exists only once that service's sidecar has counted a matching
+    request. **In the clean capture there were none, so the `error` family is absent** from
+    both files (RE2 has 0-3 error columns per case, usually zero-valued). Before the capture,
+    only the load generator's *source*-side sidecar had recorded `frontend-external` 503 UH / DC
+    at start-up; with `reporter="destination"` those are excluded (RE2's nonzero
+    `frontend-external_error` in 23/36 cases is probably that source-side view).
+- **Column comparison with RE2-OB** (`check_case.json`): every Track B column name exists in
+  RE2 (`extra_vs_re2` empty). metrics.csv 346 of RE2's 441; simple_metrics.csv 65 of 76.
+  Missing: the 52 `node-*` columns (node-exporter was disabled in increment 1, whose note
+  "not part of RE2-OB's metric set" holds for simple_metrics.csv but **not for metrics.csv**,
+  which has 13 node-* families keyed by GKE node; left disabled, recorded here), the 3 error
+  columns (above), and `container-fs-*` / `blkio` / `diskio` for every service except redis:
+  k3s's cAdvisor emits fs/blkio series only for containers that did block I/O (RE2 had 9).
+- **Load is ~5x lighter than RE2-OB's**: frontend-external ~2.6 req/s vs ~12.8 in RE2
+  (upstream loadgenerator `USERS=10`; RE2 evidently ran more). Latency and CPU are
+  correspondingly lower (frontend p50 0.036 s vs 0.119 s). Not changed in this increment; it is
+  a decision for increment 5 (raise `USERS`) and is a texture difference until then.
+- **Toolkit check**: `check_case` builds a task view the way `rcaeval-agent export` does
+  (simple_metrics.csv -> metrics.csv, `EXTRA_FILES`, `candidate_indicators`) in a temp dir and
+  runs 11 CaseToolkit calls; all OK. The case is not exported with `rcaeval-agent export`
+  itself because `trackb-ob` is not an EXPORTABLE dataset name (plan section 7's `taskjson`
+  remains for increment 7). The candidate list has 12 services incl. `frontend-external` and
+  `redis`, 55 indicators.
+- **Writer table** (`trackb.writer_table`, B.10 style): every simple_metrics column is
+  identical, timestamp for timestamp, to its metrics.csv source column; every series behind
+  every column comes from exactly one Prometheus job (cAdvisor or envoy-stats); no column is
+  application-written.
+- **Traces window**: the collector file starts at its restart (~9 s before the window start)
+  and ends at the copy (~10 s after); `traces.csv` is not trimmed to the metric window.
+
+## Test run at the end of increments 3-4
+
+`scripts/run_tests.sh` -> `out/tests-20261129T055001Z/`: all 8 pass (G1-T3, G1-T3b, strip check,
+its negative control, smoke attribution, G1-T1, G1-T2, CapEff audit). `pytest
+tests/test_p5_trackb.py`: 21 pass, 1 skipped (the protobuf round-trip needs opentelemetry-proto,
+which is in the test image, not the repo venv). Copies under
+`Msc-project/09-results/p5/2026-11-29-trackb/inc3-4/`.

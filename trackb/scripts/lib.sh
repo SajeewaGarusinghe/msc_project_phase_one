@@ -68,3 +68,51 @@ YAML
   k -n "$ns" logs "$name" -c probe | tail -1
   k -n "$ns" delete pod "$name" --wait=false >/dev/null
 }
+
+# ---- increment 3-4 helpers -------------------------------------------------------------
+REPO="$(cd "$TRACKB/.." && pwd)"
+PY=${PY:-$REPO/.venv/bin/python}           # the worker's venv (provrca_bench editable, RCAEval)
+COLLECTOR_ADDR=otel-collector.observability.svc.cluster.local:4317
+
+collector_pod() {
+  k -n observability get pod -l app=otel-collector --field-selector=status.phase=Running \
+    -o jsonpath='{.items[0].metadata.name}'
+}
+# collector_lines: lines in the collector's append-only OTLP file now (a point in time)
+collector_lines() {
+  k -n observability exec "$(collector_pod)" -c filereader -- sh -c 'wc -l < /data/otlp-traces.jsonl'
+}
+# collector_copy DEST: copy the whole collector file out
+collector_copy() {
+  k -n observability exec "$(collector_pod)" -c filereader -- cat /data/otlp-traces.jsonl > "$1"
+}
+
+# deploy_attacker PAYLOAD_FILE: (re)create attacker-pod in `ob` with the payload and the sender
+# script mounted from ConfigMaps; waits until it is Ready. The sender runs once, writes its send
+# log to an emptyDir only it mounts, then sleeps.
+deploy_attacker() {
+  local payload=$1
+  k -n ob delete deploy attacker-pod --ignore-not-found --wait=true >/dev/null
+  k -n ob create configmap attacker-code --from-file=attacker.py="$REPO/src/provrca_bench/trackb/attacker.py" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null
+  k -n ob create configmap attacker-payload --from-file=payload.jsonl="$payload" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null
+  sed "s|__SENDER_IMAGE__|$SENDER_IMAGE|" "$TRACKB/manifests/attacker/attacker.yaml" | k apply -f - >/dev/null
+  k -n ob rollout status deploy/attacker-pod --timeout=180s >/dev/null
+}
+attacker_pod() {
+  k -n ob get pod -l app=attacker-pod --field-selector=status.phase=Running \
+    -o jsonpath='{.items[0].metadata.name}'
+}
+# wait_sendlog POD: wait until the sender has written its summary line
+wait_sendlog() {
+  for _ in $(seq 60); do
+    k -n ob exec "$1" -c attacker -- cat /sendlog/sendlog.jsonl 2>/dev/null | grep -q '"summary": true' && return 0
+    sleep 2
+  done
+  echo "attacker send log has no summary line" >&2; return 1
+}
+remove_attacker() {
+  k -n ob delete deploy attacker-pod --ignore-not-found --wait=true >/dev/null
+  k -n ob delete configmap attacker-code attacker-payload --ignore-not-found >/dev/null
+}

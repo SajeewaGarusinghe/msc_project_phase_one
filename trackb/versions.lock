@@ -53,5 +53,5 @@ OTELCOL_IMAGE=otel/opentelemetry-collector-contrib:0.165.0
 
 # throwaway test image (strip check, policy probes; increment 4's attacker reuses it)
 SENDER_BASE_IMAGE=python:3.12.16-slim
-SENDER_IMAGE=trackb/otlp-sender:0.1.0
+SENDER_IMAGE=trackb/otlp-sender:0.2.0   # increment 4: probe.py send-span gained --kind/--count/--rpc-*
 SENDER_PIP="opentelemetry-proto==1.45.2 grpcio==1.85.4 protobuf==7.36.2"

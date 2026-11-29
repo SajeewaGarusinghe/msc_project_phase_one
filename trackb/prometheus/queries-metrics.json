@@ -1,0 +1,150 @@
+{
+ "container-cpu-system-seconds-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_cpu_system_seconds_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\")) * 100",
+  "label": "svc"
+ },
+ "container-cpu-usage-seconds-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_cpu_usage_seconds_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\")) * 100",
+  "label": "svc"
+ },
+ "container-cpu-user-seconds-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_cpu_user_seconds_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\")) * 100",
+  "label": "svc"
+ },
+ "container-spec-cpu-quota": {
+  "query": "sum by (svc) (label_replace(label_replace(container_spec_cpu_quota{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-memory-cache": {
+  "query": "sum by (svc) (label_replace(label_replace(container_memory_cache{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-memory-mapped-file": {
+  "query": "sum by (svc) (label_replace(label_replace(container_memory_mapped_file{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-memory-max-usage-bytes": {
+  "query": "sum by (svc) (label_replace(label_replace(container_memory_max_usage_bytes{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-memory-rss": {
+  "query": "sum by (svc) (label_replace(label_replace(container_memory_rss{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-memory-swap": {
+  "query": "sum by (svc) (label_replace(label_replace(container_memory_swap{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-memory-usage-bytes": {
+  "query": "sum by (svc) (label_replace(label_replace(container_memory_usage_bytes{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-memory-working-set-bytes": {
+  "query": "sum by (svc) (label_replace(label_replace(container_memory_working_set_bytes{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-memory-failures-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_memory_failures_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-spec-memory-limit-bytes": {
+  "query": "sum by (svc) (label_replace(label_replace(container_spec_memory_limit_bytes{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-sockets": {
+  "query": "sum by (svc) (label_replace(label_replace(container_sockets{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-fs-reads-bytes-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_fs_reads_bytes_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-fs-reads-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_fs_reads_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-fs-writes-bytes-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_fs_writes_bytes_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-fs-writes-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_fs_writes_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-blkio-device-usage-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_blkio_device_usage_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-network-receive-bytes-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_network_receive_bytes_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart|loadgenerator)-.+\",interface=\"eth0\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-network-receive-errors-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_network_receive_errors_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart|loadgenerator)-.+\",interface=\"eth0\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-network-receive-packets-dropped-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_network_receive_packets_dropped_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart|loadgenerator)-.+\",interface=\"eth0\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-network-receive-packets-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_network_receive_packets_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart|loadgenerator)-.+\",interface=\"eth0\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-network-transmit-bytes-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_network_transmit_bytes_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart|loadgenerator)-.+\",interface=\"eth0\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-network-transmit-errors-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_network_transmit_errors_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart|loadgenerator)-.+\",interface=\"eth0\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-network-transmit-packets-dropped-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_network_transmit_packets_dropped_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart|loadgenerator)-.+\",interface=\"eth0\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "container-network-transmit-packets-total": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_network_transmit_packets_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart|loadgenerator)-.+\",interface=\"eth0\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "istio-request-total": {
+  "query": "sum by (svc) (label_replace(rate(istio_requests_total{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\"}[1m]), \"svc\", \"$1\", \"destination_service_name\", \"(.+)\")) or sum by (svc) (label_replace(rate(istio_requests_total{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\",destination_workload=\"frontend\"}[1m]), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "istio-error-total": {
+  "query": "sum by (svc) (label_replace((rate(istio_requests_total{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\",response_code=~\"0|5..\"}[1m]) or rate(istio_requests_total{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\",grpc_response_status=~\"[1-9][0-9]*\"}[1m])), \"svc\", \"$1\", \"destination_service_name\", \"(.+)\")) or sum by (svc) (label_replace((rate(istio_requests_total{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\",destination_workload=\"frontend\",response_code=~\"0|5..\"}[1m]) or rate(istio_requests_total{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\",destination_workload=\"frontend\",grpc_response_status=~\"[1-9][0-9]*\"}[1m])), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "istio-latency-50": {
+  "query": "histogram_quantile(0.5, sum by (svc, le) (label_replace(rate(istio_request_duration_milliseconds_bucket{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\"}[1m]), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))) / 1000",
+  "label": "svc"
+ },
+ "istio-latency-90": {
+  "query": "histogram_quantile(0.9, sum by (svc, le) (label_replace(rate(istio_request_duration_milliseconds_bucket{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\"}[1m]), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))) / 1000",
+  "label": "svc"
+ },
+ "istio-latency-95": {
+  "query": "histogram_quantile(0.95, sum by (svc, le) (label_replace(rate(istio_request_duration_milliseconds_bucket{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\"}[1m]), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))) / 1000",
+  "label": "svc"
+ },
+ "istio-latency-99": {
+  "query": "histogram_quantile(0.99, sum by (svc, le) (label_replace(rate(istio_request_duration_milliseconds_bucket{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\"}[1m]), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))) / 1000",
+  "label": "svc"
+ },
+ "istio-bytes-50": {
+  "query": "histogram_quantile(0.5, sum by (svc, le) (label_replace(rate(istio_request_bytes_bucket{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\"}[1m]), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))) / 1000",
+  "label": "svc"
+ },
+ "istio-bytes-90": {
+  "query": "histogram_quantile(0.9, sum by (svc, le) (label_replace(rate(istio_request_bytes_bucket{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\"}[1m]), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))) / 1000",
+  "label": "svc"
+ },
+ "istio-bytes-95": {
+  "query": "histogram_quantile(0.95, sum by (svc, le) (label_replace(rate(istio_request_bytes_bucket{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\"}[1m]), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))) / 1000",
+  "label": "svc"
+ },
+ "istio-bytes-99": {
+  "query": "histogram_quantile(0.99, sum by (svc, le) (label_replace(rate(istio_request_bytes_bucket{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\"}[1m]), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))) / 1000",
+  "label": "svc"
+ }
+}

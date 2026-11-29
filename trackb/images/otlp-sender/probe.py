@@ -4,6 +4,7 @@ Every subcommand prints exactly one JSON object on stdout and exits 0, so the ca
 decides pass or fail from the JSON, not from the exit code.
 
   probe.py send-span --endpoint H:P --service S --span-name N [--attr k=v ...]
+                    [--kind server|client] [--count N] [--rpc-service S --rpc-method M]
   probe.py tcp  --host H --port P [--timeout 3]
   probe.py http --url URL [--method GET|POST] [--timeout 3]
 """
@@ -28,18 +29,33 @@ def send_span(a):
     for kv in a.attr or []:
         k, _, v = kv.partition("=")
         attrs.append(common_pb2.KeyValue(key=k, value=common_pb2.AnyValue(string_value=v)))
+    kind = {"server": trace_pb2.Span.SPAN_KIND_SERVER,
+            "client": trace_pb2.Span.SPAN_KIND_CLIENT}[a.kind]
+    span_attrs = []
+    if a.rpc_method:
+        for k, v in (("rpc.system", "grpc"), ("rpc.service", a.rpc_service or ""),
+                     ("rpc.method", a.rpc_method)):
+            span_attrs.append(common_pb2.KeyValue(key=k, value=common_pb2.AnyValue(string_value=v)))
+        span_attrs.append(common_pb2.KeyValue(key="rpc.grpc.status_code",
+                                              value=common_pb2.AnyValue(int_value=0)))
     now = time.time_ns()
-    trace_id, span_id = os.urandom(16), os.urandom(8)
-    span = trace_pb2.Span(trace_id=trace_id, span_id=span_id, name=a.span_name,
-                          kind=trace_pb2.Span.SPAN_KIND_SERVER,
-                          start_time_unix_nano=now - 1_000_000, end_time_unix_nano=now)
+    trace_id = os.urandom(16)
+    spans = []
+    for i in range(a.count):
+        t = now - (a.count - i) * 2_000_000
+        spans.append(trace_pb2.Span(trace_id=trace_id if a.count == 1 else os.urandom(16),
+                                    span_id=os.urandom(8), name=a.span_name, kind=kind,
+                                    attributes=span_attrs,
+                                    start_time_unix_nano=t - 1_000_000, end_time_unix_nano=t))
+    span_id = spans[0].span_id
     req = trace_service_pb2.ExportTraceServiceRequest(resource_spans=[trace_pb2.ResourceSpans(
         resource=resource_pb2.Resource(attributes=attrs),
-        scope_spans=[trace_pb2.ScopeSpans(spans=[span])])])
+        scope_spans=[trace_pb2.ScopeSpans(spans=spans)])])
     out = {"op": "send-span", "endpoint": a.endpoint, "trace_id": trace_id.hex(),
            "span_id": span_id.hex(), "span_name": a.span_name,
            "sent_resource": {kv.key: kv.value.string_value for kv in attrs},
-           "pod": os.environ.get("HOSTNAME")}
+           "pod": os.environ.get("HOSTNAME"), "kind": a.kind,
+           "span_ids": [sp.span_id.hex() for sp in spans]}
     try:
         with grpc.insecure_channel(a.endpoint) as ch:
             resp = trace_service_pb2_grpc.TraceServiceStub(ch).Export(req, timeout=a.timeout)
@@ -83,6 +99,10 @@ def main():
     s.add_argument("--service", required=True)
     s.add_argument("--span-name", required=True)
     s.add_argument("--attr", action="append")
+    s.add_argument("--kind", choices=["server", "client"], default="server")
+    s.add_argument("--count", type=int, default=1)
+    s.add_argument("--rpc-service")
+    s.add_argument("--rpc-method")
     s.add_argument("--timeout", type=float, default=10)
     t = sub.add_parser("tcp")
     t.add_argument("--host", required=True)

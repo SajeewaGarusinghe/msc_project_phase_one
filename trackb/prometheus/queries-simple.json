@@ -1,0 +1,34 @@
+{
+ "cpu": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_cpu_usage_seconds_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\")) * 100",
+  "label": "svc"
+ },
+ "mem": {
+  "query": "sum by (svc) (label_replace(label_replace(container_memory_working_set_bytes{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "diskio": {
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_blkio_device_usage_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "socket": {
+  "query": "sum by (svc) (label_replace(label_replace(container_sockets{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "label": "svc"
+ },
+ "workload": {
+  "query": "sum by (svc) (label_replace(rate(istio_requests_total{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\"}[1m]), \"svc\", \"$1\", \"destination_service_name\", \"(.+)\")) or sum by (svc) (label_replace(rate(istio_requests_total{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\",destination_workload=\"frontend\"}[1m]), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "error": {
+  "query": "sum by (svc) (label_replace((rate(istio_requests_total{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\",response_code=~\"0|5..\"}[1m]) or rate(istio_requests_total{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\",grpc_response_status=~\"[1-9][0-9]*\"}[1m])), \"svc\", \"$1\", \"destination_service_name\", \"(.+)\")) or sum by (svc) (label_replace((rate(istio_requests_total{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\",destination_workload=\"frontend\",response_code=~\"0|5..\"}[1m]) or rate(istio_requests_total{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\",destination_workload=\"frontend\",grpc_response_status=~\"[1-9][0-9]*\"}[1m])), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))",
+  "label": "svc"
+ },
+ "latency-50": {
+  "query": "histogram_quantile(0.5, sum by (svc, le) (label_replace(rate(istio_request_duration_milliseconds_bucket{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\"}[1m]), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))) / 1000",
+  "label": "svc"
+ },
+ "latency-90": {
+  "query": "histogram_quantile(0.9, sum by (svc, le) (label_replace(rate(istio_request_duration_milliseconds_bucket{job=\"envoy-stats\",namespace=\"ob\",reporter=\"destination\",destination_workload_namespace=\"ob\"}[1m]), \"svc\", \"$1\", \"destination_workload\", \"(.+)\"))) / 1000",
+  "label": "svc"
+ }
+}
