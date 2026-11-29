@@ -32,6 +32,7 @@ else:
 print(f"{max(float(v[col]), 1.0)/1000:.3f}s")
 PY
 }
+done_() { [ -d "$C/stress_$1/1" ] && echo "$1 already exported; skipped"; }   # resume after a failure
 run() {   # KIND: capture + export
   local raw; raw=$("$S/capture_stress.sh" "$1" | tail -1)
   "$S/export_case.sh" "$raw" "$C/stress_$1/1" > "$raw/export.log" 2>&1 || true
@@ -44,20 +45,24 @@ if [ ! -d "$C/clean_baseline/2" ]; then
   echo "clean_baseline/2 $raw $(grep '"result"' "$raw/check_case.json" | tail -1)"
 fi
 
+if ! done_ proxy_timeout; then
 P=$("$S/stress_probe.sh" currencyservice currencyservice 150 >/dev/null; ls -d "$OUT"/stress-probe-*-currencyservice | tail -1)/probe.json
 T_FE=$(q "$P" "frontendservice -> hipstershop.CurrencyService/Convert" p75_ms) || exit 1
 T_CO=$(q "$P" "checkoutservice -> hipstershop.CurrencyService/Convert" p50_ms) || exit 1
 T_FE=$T_FE T_CO=$T_CO run proxy_timeout
+fi
 
-P50_JSON=$("$PY" -m provrca_bench.trackb.stress_probe --endpoints "$C/clean_baseline/2/istio-proxy-access.jsonl" \
+done_ client_cancel || P50_JSON=$("$PY" -m provrca_bench.trackb.stress_probe --endpoints "$C/clean_baseline/2/istio-proxy-access.jsonl" \
            | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["p50_s"]))') \
   run client_cancel
 
-PCT=30 run retries
+done_ retries || PCT=30 run retries
 
+if ! done_ retries_pertry; then
 P=$("$S/stress_probe.sh" productcatalogservice productcatalogservice 150 >/dev/null; ls -d "$OUT"/stress-probe-*-productcatalogservice | tail -1)/probe.json
 PTT=$(q "$P" "__all__" p75_ms) || exit 1
 PTT=$PTT run retries_pertry
+fi
 
-N_RESTARTS=10 run restart
+done_ restart || N_RESTARTS=10 run restart
 echo done

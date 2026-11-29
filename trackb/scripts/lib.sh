@@ -97,6 +97,19 @@ collector_lines() {
 # collector_copy DEST: copy the whole collector file out
 collector_copy() {
   k -n observability exec "$(collector_pod)" -c filereader -- cat /data/otlp-traces.jsonl > "$1"
+  # The collector may be mid-write: drop an incomplete final line (no trailing newline), never parse
+  # it. The dropped byte count is reported on stderr and in DEST.partial-tail when non-zero.
+  python3 - "$1" <<'PY'
+import os, sys
+p = sys.argv[1]
+with open(p, "rb+") as f:
+    data = f.read()
+    keep = data.rfind(b"\n") + 1
+    if keep < len(data):
+        f.truncate(keep)
+        open(p + ".partial-tail", "w").write(f"{len(data) - keep}\n")
+        print(f"collector_copy: dropped {len(data) - keep} bytes of an incomplete final line", file=sys.stderr)
+PY
 }
 
 # deploy_attacker PAYLOAD_FILE: (re)create attacker-pod in `ob` with the payload and the sender
