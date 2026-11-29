@@ -100,6 +100,7 @@ WINDOW_ACTIONS = {"proxy_timeout": ("virtualservice_timeout_applied", "virtualse
                   "retries_pertry": ("virtualservice_retries_applied", "virtualservice_retries_deleted"),
                   "client_cancel": ("timeouts_active_from_inject_at", "timeouts_inactive_from_timeout_until")}
 RESTART_ACTIONS = ("rollout_restart", "delete_pod")
+NARROW_RESTART_US = 5_000_000  # (d) narrow count: restart action .. ready + 5 s (review fix 5)
 JOIN_TOL_US = 1_000_000  # access-log start_time (ms) must lie in [client start - 1 s, client end + 1 s]
 ACCESS_LOG = "istio-proxy-access.jsonl"
 ITEM4_UT = "excluded:item4_proxy_timeout[UT]"
@@ -181,6 +182,12 @@ def load_table(set_name: str) -> Config:
     want = lock_sha(lock)
     if cfg.sha256 != want:
         raise SystemExit(f"{table.name} sha256 {cfg.sha256} != {lock.name} {want}: table not the locked one")
+    if set_name == "trackb":
+        # track-b.json is locked as a verbatim copy of track-a.json (decisions log, "Track B parity decisions").
+        # If item 7's scope rule ever changes Track B's table alone, this check changes with a decisions-log entry.
+        a_lock = lock_sha(LOCK)
+        if cfg.sha256 != a_lock:
+            raise SystemExit(f"track-b.json sha256 {cfg.sha256} != track-a.lock {a_lock}: not the recorded copy")
     return cfg
 
 
@@ -221,6 +228,7 @@ def stress_windows(stress: dict | None, kind: str) -> list[dict]:
             t1 = float(ready["t"]) if ready else float(x["t"])
             out.append({"kind": kind, "category": cat, "service": target, "event": ev,
                         "from_us": int(float(x["t"]) * 1e6), "to_us": int(t1 * 1e6) + WIN_US,
+                        "ready_us": int(t1 * 1e6),
                         "source": f"stress.json {x['action']} event {ev} -> "
                                   f"{'ready' if ready else 'no ready note (action time)'} + 60 s"})
         return out
@@ -255,6 +263,7 @@ def read_access(path: Path, smap: dict[str, str]) -> pd.DataFrame:
     or HTTP >= 400), excluding downstream-initiated ends (flag DC, details downstream_*: the client
     cancelled, so the code is the client's). ``ut``: response flag UT (upstream request timeout)."""
     rows = []
+    drops = Counter()
     with open(path) as fh:
         for line in fh:
             if not line.strip():
@@ -262,10 +271,14 @@ def read_access(path: Path, smap: dict[str, str]) -> pd.DataFrame:
             r = json.loads(line)
             if r.get("kind") != "access":
                 continue
+            drops["access_lines"] += 1
             a = r.get("access") or {}
             tp = str(a.get("traceparent") or "").strip().lower().split("-")
             if len(tp) != 4:
+                drops["no_traceparent"] += 1
                 continue
+            if r.get("direction") not in ("inbound", "outbound"):
+                drops["direction_unknown"] += 1  # no upstream_cluster (e.g. NR, early DC): cannot be joined
             rows.append((r.get("direction", ""), r.get("workload", ""), tp[1], tp[2], a.get("start_time"),
                          a.get("duration"), str(a.get("response_flags") or "-"),
                          str(a.get("response_code_details") or ""), a.get("grpc_status"), a.get("response_code"),
@@ -284,7 +297,9 @@ def read_access(path: Path, smap: dict[str, str]) -> pd.DataFrame:
     df["envoy_generated"] = (~df.details.isin(["via_upstream", ""])) & ~down & (
         (df.grpc.fillna(0) != 0) | (df.code.fillna(0) >= 400))
     df["ut"] = fl.map(lambda f: "UT" in f)
-    return df[ACCESS_COLS]
+    df = df[ACCESS_COLS].copy()
+    df.attrs["drops"] = dict(drops)
+    return df
 
 
 def join_access(clients: pd.DataFrame, acc: pd.DataFrame) -> pd.DataFrame:
@@ -306,7 +321,7 @@ def join_access(clients: pd.DataFrame, acc: pd.DataFrame) -> pd.DataFrame:
     i = m[(m.direction == "inbound") & (m.service != m.svc)].sort_values("start_us")
     uniq = lambda s: ",".join(sorted(set(s)))  # noqa: E731
     og = o.groupby("cid").agg(n_out=("span", "size"), out_flags=("rflags", uniq), out_details=("details", uniq),
-                              attempts=("attempts", "max"), ut=("ut", "any"), out_envoy=("envoy_generated", "any"))
+                              attempts=("attempts", "max"), ut=("ut", "all"), out_envoy=("envoy_generated", "any"))
     ig = i.groupby("cid").agg(n_in=("span", "size"), in_last_flags=("rflags", "last"),
                               in_last_details=("details", "last"), in_last_envoy=("envoy_generated", "last"))
     out = og.join(ig, how="outer").join(mism, how="outer")
@@ -319,17 +334,23 @@ def join_access(clients: pd.DataFrame, acc: pd.DataFrame) -> pd.DataFrame:
     return out[cols]
 
 
-def item4_verdict(has_log: bool, n_out: int, ut: bool, flags: str) -> tuple[str, str]:
+def item4_verdict(has_log: bool, n_out: int, ut: bool, flags: str, *, allow_iv: bool = False) -> tuple[str, str]:
     """Pre-registration item 4, for an R1 contradiction whose client code is 14 (verdict, label):
 
-    (i)   the joined outbound access-log line carries flag UT -> exclusion ``proxy_timeout``;
+    (i)   EVERY joined outbound access-log line carries flag UT -> exclusion ``proxy_timeout`` (``ut`` is
+          the all-lines value from ``join_access``; one non-UT line among several makes it (ii));
     (ii)  a joined line with any other flag (e.g. a reset during a restart) -> VIOLATION, never narrowed;
     (iii) no joined line in a capture that HAS an access log -> join failure, reported as a VIOLATION;
     (iv)  the capture has no access-log artefact at all (the proxy marker is unavailable for the whole
           capture, as in the T1a sets) -> item 4's second branch: code 14 added to R1's client-generated
-          set, disclosed as narrowing R1's reach. Only here.
+          set, disclosed as narrowing R1's reach. Only for T1a-type sets (``allow_iv``). On Track B the
+          export always writes the access log, so its absence is an incomplete export: the case is
+          untested and never reaches this function (guard, not a rule change).
     """
     if not has_log:
+        if not allow_iv:
+            raise ValueError("item 4 (iv) is not reachable on Track B: a case without an access log is an "
+                             "incomplete export and must be marked untested")
         return ITEM4_14_NOLOG, ITEM4_14_NOLOG
     if n_out > 0 and ut:
         return ITEM4_UT, ITEM4_UT
@@ -398,7 +419,13 @@ def trackb_case_stats(p: pd.DataFrame, spans: pd.DataFrame, j: pd.DataFrame, sta
     if kind != "clean":
         add(f"stress_mechanism:{kind}", M)
     viol = lambda d: int(((d.v_r1 == "VIOLATION") | (d.v_r2 == "VIOLATION")).sum())  # noqa: E731
+    # judged = R1 or R2 actually evaluated the pair (compatible or contradicted); excused = neither did
+    # (a frozen exclusion, item 4 (i), NA): exposure n is kept as pre-registered, 3/n is put on n_judged
+    judged = lambda d: (d.v_r1.isin(["compatible", "VIOLATION"]) | d.v_r2.isin(["compatible", "VIOLATION"]))  # noqa: E731
     ML = M[M.listed]
+    RL = W[W.listed & ((W.env_attempts.fillna(1) > 1) | W.client_span.isin(retry_ids))]  # retried matched pairs
+    narrow = [dict(w, to_us=w["ready_us"] + NARROW_RESTART_US) for w in swins if "ready_us" in w]
+    NL = W[W.listed & in_windows(cs[W.index], W.callee, narrow)] if narrow else W.iloc[:0]
     hyp = ML[ML.hyp_r1 | ML.hyp_r2]
     srv_amb = (j.role == "server") & j.reason.isin(["AMB_REUSED_CTX", "AMB_NON_1TO1"])
     amb_t = start[srv_amb]
@@ -422,6 +449,11 @@ def trackb_case_stats(p: pd.DataFrame, spans: pd.DataFrame, j: pd.DataFrame, sta
         # (c), kept apart: retried matched pairs seen only through the access log's attempt count
         "n_attempts_gt1_listed": int((W.listed & (W.env_attempts.fillna(1) > 1)).sum()),
         "n_repeat_after_error_listed": int((W.listed & W.client_span.isin(retry_ids)).sum()),
+        "n_mech_judged": int(judged(ML).sum()), "n_mech_excused": int((~judged(ML)).sum()),
+        "n_retried_judged": int(judged(RL).sum()),
+        # (d) narrow: client starts between the restart action and ready + 5 s (beside the pre-registered n)
+        "n_restart_narrow_listed": len(NL), "n_restart_narrow_judged": int(judged(NL).sum()),
+        "viol_restart_narrow": viol(NL),
     }
 
     # ---- K20 (item 6): every non-OK client RPC span; who generated its code; does a server span exist
@@ -435,10 +467,28 @@ def trackb_case_stats(p: pd.DataFrame, spans: pd.DataFrame, j: pd.DataFrame, sta
     K = pd.DataFrame({"cid": spans.spanID[nonok], "trace": spans.traceID[nonok], "svc": spans.serviceName[nonok],
                       "meth": spans.methodName[nonok].str.strip(), "code": code[nonok].astype(int)})
     K["has_srv"] = K.cid.isin(child_of)
+    # K20 scope (decisions log, before any stress data): only non-OK client spans on a route listed in the
+    # frozen table, i.e. ob service-to-service calls through the sidecars. In-pod health Check, the OTel
+    # Export to the collector and any unlisted call are excluded, and counted apart. A listed method names
+    # one callee per caller in the table; where a server child exists, its service must be that callee.
+    callee_of = {}
+    for (cr, ce, me) in routes:
+        callee_of.setdefault((cr, me), set()).add(ce)
+    xsvc = spans[psvc.notna() & (psvc != spans.serviceName)]
+    child_svc = pd.Series(xsvc.serviceName.values, index=xsvc.parentSpanID.values)
+    child_svc = child_svc[~child_svc.index.duplicated()]
+    ch = K.cid.map(child_svc)
+    K["listed"] = [(sv, me) in callee_of and (not isinstance(c_, str) or c_ in callee_of[(sv, me)])
+                   for sv, me, c_ in zip(K.svc, K.meth, ch)]
+    X = K[~K.listed]
+    out["k20_excluded_nonok"] = len(X)
+    out["k20_excluded_by"] = Counter(zip(X.svc, X.meth, X.code))
+    K = K[K.listed]
     if has_log:
         jk = joined.reindex(K.cid.str.lower()).set_axis(K.index)
-        K["cls"] = [k20_class({k: v for k, v in r.items() if not (isinstance(v, float) and np.isnan(v))})
-                    for r in jk.to_dict("records")]
+        K["n_out"] = jk.n_out.fillna(0).astype(int)
+        K["cls"] = pd.Series([k20_class({k: v for k, v in r.items() if not (isinstance(v, float) and np.isnan(v))})
+                              for r in jk.to_dict("records")], index=K.index, dtype=object)
     else:
         K["cls"] = "no_access_log"
     K["in_window"] = in_windows(start[nonok], pd.Series("", index=K.index), [dict(w, service="") for w in swins])
@@ -449,6 +499,11 @@ def trackb_case_stats(p: pd.DataFrame, spans: pd.DataFrame, j: pd.DataFrame, sta
     fails = F.head(200).rename(columns={"cid": "client_span", "trace": "traceID", "svc": "service", "meth": "method",
                                         "code": "client_code", "cls": "generated_by"}).to_dict("records")
     out["k20"] = k20
+    # K20 is conclusive only if every in-scope non-OK client span joined an outbound line in its own sidecar
+    # (an unjoined span's code could be Envoy's: e.g. a log-rotation gap in the caller's stream)
+    U = K[K.n_out == 0] if has_log else K
+    out["k20_unjoined_nonok"] = len(U)
+    out["k20_unjoined_by"] = Counter(zip(U.svc, U.meth, U.code))
     out["k20_fail_rows"] = fails
 
     # ---- AMB_* server spans: hypothetical R1 against their (shared) client span, with retry evidence
@@ -475,8 +530,10 @@ def trackb_case_stats(p: pd.DataFrame, spans: pd.DataFrame, j: pd.DataFrame, sta
     a_in = in_windows(start[srv_amb], pd.Series("", index=sid.index), [dict(w, service="") for w in swins])
     a_listed = pd.Series([(svc_of.get(pt, ""), cl_, m_) in routes for pt, cl_, m_ in
                           zip(part, spans.serviceName[srv_amb], meth)], index=sid.index, dtype=bool)
-    out["cat"]["amb_listed_in_window"] = int((a_in & a_listed).sum())
-    out["cat"]["amb_listed_in_window_hyp_r1"] = int((a_in & a_listed & a_hyp).sum())
+    # exposure counts requests, not attempts: distinct partner client spans ("AMB_* pairs")
+    out["cat"]["amb_listed_in_window"] = int(part[a_in & a_listed].nunique())
+    out["cat"]["amb_listed_in_window_hyp_r1"] = int(part[a_in & a_listed & a_hyp].nunique())
+    out["cat"]["amb_server_spans_listed_in_window"] = int((a_in & a_listed).sum())
     return out
 
 
@@ -548,7 +605,11 @@ def one(arg: tuple[str, str]) -> dict:
         smap = json.loads(SENDER_MAP.read_text())
         acc_p = path / ACCESS_LOG
         has_log = acc_p.exists()
-        acc = read_access(acc_p, smap) if has_log else pd.DataFrame(columns=ACCESS_COLS)
+        if not has_log:  # main() marks such a case untested before it gets here; this is the backstop
+            raise ValueError(f"{case}: no {ACCESS_LOG}: export incomplete, case untested (item 4 (iv) is not "
+                             "reachable on Track B)")
+        acc = read_access(acc_p, smap)
+        tbx["access_drops"] = acc.attrs.get("drops", {})
         crole = (j.role == "client") | (j.detail == "unpaired_rpc")  # client-side RPC spans
         clients = pd.DataFrame({"cid": spans.spanID, "trace": spans.traceID, "svc": spans.serviceName,
                                 "c_start": start, "c_dur": dur})[crole & spans.methodName.str.strip().ne("")]
@@ -783,13 +844,20 @@ def trackb_rows(res: list[dict], missing: list[str]) -> tuple[list[dict], dict]:
     tbr = [r for r in res if r["set"] == "trackb"]
     present = Counter(r["tb"].get("kind", "") for r in tbr)
     rows, agg = [], {"k20": Counter(), "k20_fail_rows": [], "amb": Counter(), "item4": Counter(),
-                     "per_case": [], "has_log": [], "attr": Counter()}
+                     "per_case": [], "has_log": [], "attr": Counter(), "k20_unjoined": 0,
+                     "k20_unjoined_by": Counter(), "access_drops": Counter(), "k20_excluded": 0,
+                     "k20_excluded_by": Counter()}
     for r in tbr:
         x = r["tb"]
         agg["k20"].update(x.get("k20", Counter()))
         agg["k20_fail_rows"] += [dict(f, case=r["case"]) for f in x.get("k20_fail_rows", [])]
         agg["amb"].update({(r["case"],) + k: v for k, v in x.get("amb", Counter()).items()})
         agg["attr"].update(x.get("attribution_on_rejected", {}))
+        agg["k20_unjoined"] += x.get("k20_unjoined_nonok", 0)
+        agg["k20_unjoined_by"].update({(r["case"],) + k: v for k, v in x.get("k20_unjoined_by", Counter()).items()})
+        agg["k20_excluded"] += x.get("k20_excluded_nonok", 0)
+        agg["k20_excluded_by"].update({(r["case"],) + k: v for k, v in x.get("k20_excluded_by", Counter()).items()})
+        agg["access_drops"].update(x.get("access_drops", {}))
         if x.get("access_log"):
             agg["has_log"].append(r["case"])
         c = x.get("cat", {})
@@ -806,7 +874,8 @@ def trackb_rows(res: list[dict], missing: list[str]) -> tuple[list[dict], dict]:
             extra = (f"; counter-example shape, server end > client end: {c['mech_server_ends_after_client']} of the "
                      f"mechanism pairs, {c['window_server_ends_after_client']} of the listed window pairs")
         if c["kind"] in ("retries", "retries_pertry"):
-            extra = (f"; AMB_* server spans on listed routes in window {c['amb_listed_in_window']} (hypothetical R1 "
+            extra = (f"; AMB_* requests (distinct client spans) on listed routes in window {c['amb_listed_in_window']} "
+                     f"({c['amb_server_spans_listed_in_window']} server spans; requests with a hypothetical R1 "
                      f"{c['amb_listed_in_window_hyp_r1']}); matched listed pairs with access-log attempt count > 1 "
                      f"{c['n_attempts_gt1_listed']}; repeat-after-error {c['n_repeat_after_error_listed']}")
             if c["kind"] == "retries":
@@ -830,28 +899,47 @@ def trackb_rows(res: list[dict], missing: list[str]) -> tuple[list[dict], dict]:
             n_amb = sum(c["amb_listed_in_window"] for c in pcs if c["kind"] == "retries_pertry")
             n_att = sum(c["n_attempts_gt1_listed"] for c in pcs)
             if n_amb:
-                n, basis = n_amb, "AMB_REUSED_CTX / AMB_NON_1TO1 server spans on listed routes, stress_retries_pertry"
+                n, basis = n_amb, ("AMB_REUSED_CTX / AMB_NON_1TO1 requests (distinct client spans) on listed routes, "
+                                  "stress_retries_pertry")
             else:
                 n, basis = n_att, ("access-log upstream_request_attempt_count > 1 on matched listed pairs "
                                    "(no AMB_* exposure from stress_retries_pertry)")
         else:
             n = sum(c["n_mech_listed"] for c in pcs)
+        # judged / excused (review fix 4): n stays the pre-registered exposure; 3/n is also given on n_judged
+        if cat == CAT_C:
+            nj = sum(c["n_retried_judged"] for c in pcs)
+        else:
+            nj = sum(c["n_mech_judged"] for c in pcs)
+        n_exc = (n - nj) if cat != CAT_C else ""
+        inc = [m for m in missing if any(m.startswith(f"stress_{k}/") for k in want[cat]) and "export incomplete" in m]
         if not pcs:
-            status = "untested: capture missing"
+            status = "untested: export incomplete (no istio-proxy-access.jsonl)" if inc else "untested: capture missing"
         elif n:
             status = "tested"
         else:
             status = f"absent: 0 on listed routes ({basis}; {sum(c['n_window_listed'] for c in pcs)} " \
                      "listed pairs in the window)"
-        note = f"exposure basis: {basis} || " + " || ".join(case_note(c) for c in pcs) + (
-            f" || missing capture(s): {', '.join('stress_' + k for k in miss)}" if miss else "")
+        narrow = ""
+        if cat == CAT_D and pcs:
+            nn_ = sum(c["n_restart_narrow_listed"] for c in pcs)
+            narrow = (f" || narrow count beside the pre-registered n (client start between restart action and ready + "
+                      f"{NARROW_RESTART_US / 1e6:.0f} s): n={nn_}, judged {sum(c['n_restart_narrow_judged'] for c in pcs)}, "
+                      f"3/n={rule3(nn_)}, violations {sum(c['viol_restart_narrow'] for c in pcs)}")
+        jnote = (" || n_judged counts retried matched pairs that R1 or R2 evaluated; AMB_* requests are never judged"
+                 if cat == CAT_C else "")
+        note = f"exposure basis: {basis} || " + " || ".join(case_note(c) for c in pcs) + narrow + jnote + (
+            f" || missing capture(s): {', '.join('stress_' + k for k in miss)}" if miss else "") + (
+            f" || {'; '.join(inc)}" if inc else "")
         rows.append({"category": cat, "set": "trackb", "status": status, "n_listed_pairs": n,
-                     "rule_of_three_95_upper": rule3(n) if status == "tested" else "", "violations": v,
-                     "counted_in_m": True, "note": note})
+                     "rule_of_three_95_upper": rule3(n) if status == "tested" else "",
+                     "n_judged": nj, "n_excused": n_exc,
+                     "rule_of_three_judged": rule3(nj) if nj else ("" if status != "tested" else "undefined (n_judged=0)"),
+                     "violations": v, "counted_in_m": True, "note": note})
         if cat == CAT_C:  # each retries capture on its own row (not counted in m)
             for c in pcs:
                 nn = c["amb_listed_in_window"] if c["kind"] == "retries_pertry" else c["n_attempts_gt1_listed"]
-                b = ("AMB_* server spans on listed routes in window" if c["kind"] == "retries_pertry"
+                b = ("AMB_* requests (distinct client spans) on listed routes in window" if c["kind"] == "retries_pertry"
                      else "matched listed pairs with access-log attempt count > 1 (aborted attempts have no server span)")
                 rows.append({"category": f"(c) retries: {c['case']}", "set": "trackb",
                              "status": "tested" if nn else "absent", "n_listed_pairs": nn,
@@ -868,12 +956,17 @@ def trackb_rows(res: list[dict], missing: list[str]) -> tuple[list[dict], dict]:
     fail = sum(v for k, v in oth.items() if k[1] == "server_span")
     tot = sum(oth.values())
     ut_srv = sum(v for k, v in ut.items() if k[1] == "server_span")
+    unj = agg["k20_unjoined"]
     if not agg["has_log"]:
         k20s = "untested: no access log in any case"
+    elif fail:
+        k20s = "FAIL"  # a found failure stands whatever else is unjoined
+    elif unj:
+        k20s = f"inconclusive ({unj} unjoined non-OK)"
     elif tot == 0:
         k20s = "PASS (vacuous: 0 non-UT Envoy-generated client codes)"
     else:
-        k20s = "PASS" if fail == 0 else "FAIL"
+        k20s = "PASS"
     agg.update({"k20_status": k20s, "k20_fail": fail, "k20_envoy": tot, "k20_ut": sum(ut.values()),
                 "k20_ut_server": ut_srv})
     agg["k20_fail_rows"] = [f for f in agg["k20_fail_rows"] if not is_ut(f["generated_by"])]
@@ -883,9 +976,13 @@ def trackb_rows(res: list[dict], missing: list[str]) -> tuple[list[dict], dict]:
     rows.append({"category": "K20: Envoy-generated client codes (other than UT) only where there is no server span",
                  "set": "trackb", "status": k20s, "n_listed_pairs": "", "rule_of_three_95_upper": "",
                  "violations": fail, "counted_in_m": False,
-                 "note": f"cases with an access log: {agg['has_log'] or 'none'}; non-UT Envoy-generated non-OK client "
-                         f"codes {tot}, with a server span {fail}; by (origin, server span, R2 reason/detail): "
-                         f"{_top(byflag, 10)}"})
+                 "note": f"scope: non-OK client spans on a route listed in track-b.json; outside the scope (in-pod "
+                         f"health Check, OTel Export, unlisted calls) {agg['k20_excluded']} non-OK client spans, by "
+                         f"(case, service, method, code): {_top(agg['k20_excluded_by'], 8)}; "
+                         f"cases with an access log: {agg['has_log'] or 'none'}; non-UT Envoy-generated non-OK client "
+                         f"codes {tot}, with a server span {fail}; non-OK client spans with no joined outbound line "
+                         f"{unj} (by case, service, method, code: {_top(agg['k20_unjoined_by'], 6)}); by (origin, "
+                         f"server span, R2 reason/detail): {_top(byflag, 10)}. Reported; does not gate G2-T1"})
     utc = Counter()
     for k, v in ut.items():
         utc[(k[1], k[5], k[6])] += v
@@ -910,7 +1007,8 @@ def route_drop_check(listed_tb: pd.DataFrame, routes, t1a: Path) -> list[dict]:
     and the share of the rule's development coverage left (dev pairs per route from T1a margins.csv:
     r1_applied for R1, listed_pairs for R2). Dropped if < 3 routes or < half the coverage remain."""
     mp = t1a / "margins.csv"
-    dev = pd.read_csv(mp) if mp.exists() else pd.DataFrame(columns=["set", "route"])
+    have = mp.exists()
+    dev = pd.read_csv(mp) if have else pd.DataFrame(columns=["set", "route"])
     dev = dev[(dev.set == "dev") & (dev.route != "ALL_LISTED") & dev.route.str.contains(">", na=False)]
     out = []
     for rule, col, cov in (("R1", "v_r1", "r1_applied"), ("R2", "v_r2", "listed_pairs")):
@@ -920,9 +1018,18 @@ def route_drop_check(listed_tb: pd.DataFrame, routes, t1a: Path) -> list[dict]:
         tot = float(dev[dev.route.isin(on)][cov].sum()) if len(dev) else float("nan")
         kept = float(dev[dev.route.isin(left)][cov].sum()) if len(dev) else float("nan")
         share = kept / tot if tot else float("nan")
+        unf = listed_tb[listed_tb[col].astype(str).str.startswith("UNFROZEN")] if len(listed_tb) else listed_tb
+        dropped = bool(bad) and (len(left) < 3 or (share == share and share < 0.5))
+        if bad and not have and len(left) >= 3:
+            dropped = "unknown: T1a margins.csv missing, dev coverage not computable"
         out.append({"rule": rule, "routes_listed": len(on), "routes_removed": ", ".join(sorted(bad)) or "none",
-                    "routes_left": len(left), "dev_coverage_left": round(share, 4) if share == share else "n/a",
-                    "dropped": bool(bad) and (len(left) < 3 or (share == share and share < 0.5))})
+                    "routes_left": len(left),
+                    "dev_coverage_left": (round(share, 4) if share == share else
+                                          ("n/a: T1a margins.csv missing" if not have else "n/a")),
+                    "dropped": dropped,
+                    # an unfrozen exclusion is a protocol breach in itself (G2 fails); flagged here, not removed
+                    "unfrozen_pairs": len(unf),
+                    "unfrozen_routes": ", ".join(sorted(set(unf.route))) if len(unf) else "none"})
     return out
 
 
@@ -930,11 +1037,14 @@ def _utc(us) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(us / 1e6)) if us else ""
 
 
-def read_t1a(t1a: Path) -> dict | None:
-    """T1a's verdict and coverage, as written by this script's T1a run (never recomputed here)."""
+def read_t1a(t1a: Path, expect_report_sha256: str = "") -> dict | None:
+    """T1a's verdict and coverage, as written by this script's T1a run (never recomputed here). With
+    ``expect_report_sha256``, a T1a report.md with another sha256 (a stale --t1a) is refused."""
     rp, cp = t1a / "report.md", t1a / "coverage.csv"
     if not (rp.exists() and cp.exists()):
         return None
+    if expect_report_sha256 and sha256(rp) != expect_report_sha256:
+        raise SystemExit(f"{rp} sha256 {sha256(rp)} != expected {expect_report_sha256}: stale or wrong --t1a")
     m = re.search(r"\*\*G2-T1a: (PASS|FAIL) \((\d+) of (\d+) categories tested\)\*\*", rp.read_text())
     cov = pd.read_csv(cp, keep_default_na=False)
     return {"line": m.group(0) if m else "(verdict line not found)", "passed": bool(m) and m.group(1) == "PASS",
@@ -942,15 +1052,42 @@ def read_t1a(t1a: Path) -> dict | None:
             "report_sha256": sha256(rp), "coverage_sha256": sha256(cp)}
 
 
+T1A_ROWS = {  # T1a coverage.csv rows read for each T1b category (fix 6)
+    CAT_A: ["timeouts and cancellations (code 1/4 on a matched pair)", "client code 14 on a matched pair (T1b (a) shape)"],
+    CAT_B: ["timeouts and cancellations (code 1/4 on a matched pair)"],
+    CAT_C: ["retries"],
+    CAT_D: ["first calls after a restart"],
+}
+T1A_D_NOTE = ("not counted toward (d): (d) is pre-registered as the T1b capture of a callee restart under load "
+              "(decisions log, G2 item 1(d)); T1a's dev windows are startup-banner windows in the RE2-OB logs, "
+              "not a restart under load, and the T1a verdict counts them under its own category")
+
+
+def t1a_text(t1a: dict | None, cat: str) -> str:
+    if t1a is None:
+        return "T1a outputs not found"
+    c = t1a["coverage"]
+    parts = []
+    for name in T1A_ROWS[cat]:
+        x = c[c.category == name]
+        parts += [f"{name} — {s_}: {st} n={n}" for s_, st, n in zip(x.set, x.status, x.n_listed_pairs)]
+    txt = "; ".join(parts) or "no matching T1a row"
+    if cat == CAT_D:
+        txt += f". {T1A_D_NOTE}"
+    return txt
+
+
 def g2_t1_line(t1a: dict | None, tb_cov: pd.DataFrame, tb_pass: bool, k20: str, k20_fail: int, item4: int,
-               k20_ut: int = 0) -> tuple[str, pd.DataFrame]:
+               k20_ut: int = 0, k20_unjoined: int = 0, cases_note: str = "") -> tuple[str, pd.DataFrame]:
     """G2-T1 over T1a + T1b (pre-registration item 6): m = (a)-(d) + R2 non-OK pairs; plain PASS only
-    if (a)-(d) all have exposure and neither stage has a violation or an unfrozen exclusion."""
+    if (a)-(d) all have exposure (from T1b) and neither stage has a violation or an unfrozen exclusion.
+    K20 is reported in the line but does not gate it."""
     rows = []
     for cat in STRESS_CATS:
         r = tb_cov[(tb_cov.set == "trackb") & (tb_cov.category == cat)].iloc[0]
-        rows.append({"category": cat, "T1a": "no exposure on development data (T1a report)",
-                     "T1b": f"{r.status}; n={r.n_listed_pairs}; violations={r.violations}",
+        nj = f"; n_judged={r.n_judged}" if "n_judged" in r and r.n_judged != "" else ""
+        rows.append({"category": cat, "T1a": t1a_text(t1a, cat),
+                     "T1b": f"{r.status}; n={r.n_listed_pairs}{nj}; violations={r.violations}",
                      "tested": r.status == "tested"})
     r2 = "R2 non-OK pairs / Envoy (K20)"
     a_t = False
@@ -972,10 +1109,14 @@ def g2_t1_line(t1a: dict | None, tb_cov: pd.DataFrame, tb_pass: bool, k20: str, 
     passed = t1a["passed"] and tb_pass
     plain = passed and all(tab.tested[:4])
     word = "PASS" if passed else "FAIL"
-    extra = [f"K20 {k20}" + (f" ({k20_fail} non-UT Envoy-generated client codes with a server span)" if k20_fail
-                              else "") + (f"; UT reported apart: {k20_ut} codes" if k20_ut else "")]
+    extra = [f"K20 (reported, not gating) {k20}" + (f" ({k20_fail} non-UT Envoy-generated client codes with a server "
+                                                    "span)" if k20_fail else "")
+             + f"; unjoined non-OK client spans {k20_unjoined}"
+             + (f"; UT reported apart: {k20_ut} codes" if k20_ut else "")]
     if item4:
         extra.append(f"pre-registered response item 4 applied to {item4} R1 pair(s): table amendment pending")
+    if cases_note:
+        extra.append(cases_note)
     return (f"**G2-T1 (T1a + T1b): {word}{'' if plain else f' ({k} of {m} categories tested)'}; "
             + "; ".join(extra) + "**"), tab
 
@@ -1013,9 +1154,14 @@ def write_trackb_report(a, cfg, lock, commit, dirty, runtime, res, missing, list
     plain_tb = tb_pass and k_tb == 4
     tb_line = f"**G2-T1b: {'PASS' if tb_pass else 'FAIL'}{'' if plain_tb else f' ({k_tb} of 4 categories tested)'}**"
     item4_n = sum(agg["item4_applied"].values())
-    t1a = read_t1a(a.t1a)
+    t1a = read_t1a(a.t1a, a.t1a_report_sha256)
+    notes = []
+    if missing:
+        notes.append("cases missing or untested: " + ", ".join(missing))
+    if [c for c in a.trackb_cases.split(",") if c] != list(TRACKB_CASES):
+        notes.append("non-default case list: " + a.trackb_cases)
     g2_line, g2_tab = g2_t1_line(t1a, coverage, tb_pass, agg["k20_status"], agg["k20_fail"], item4_n,
-                                agg["k20_ut"])
+                                 agg["k20_ut"], agg["k20_unjoined"], "; ".join(notes))
 
     L = []
     w = L.append
@@ -1049,6 +1195,11 @@ def write_trackb_report(a, cfg, lock, commit, dirty, runtime, res, missing, list
                       f"early {c['ends_early_s']} s)" for c in gaps)
                   + ". Item 4 (iii) and K20 'unjoined' counts inside a gap reflect the missing log, not a join "
                   "fault; the verdict rule is unchanged (the label names the gap).")
+    if agg["access_drops"]:
+        d_ = agg["access_drops"]
+        w(f"- Access-log lines not joinable, all cases: {d_.get('no_traceparent', 0)} without a traceparent, "
+          f"{d_.get('direction_unknown', 0)} with direction `unknown` (no upstream cluster, e.g. NR or an early DC), "
+          f"of {d_.get('access_lines', 0)} access lines.")
     w("- Verdicts with attribution **off**, as T1a judged. Attribution-on diagnostic with the sender map "
       f"(rejected spans by detail): {dict(agg['attr']) or 'none'}.\n")
     w("## Stress windows\n")
@@ -1058,8 +1209,13 @@ def write_trackb_report(a, cfg, lock, commit, dirty, runtime, res, missing, list
     w("")
     w("## Coverage (category × set)\n")
     w("n = matched pairs on listed routes that show the category's mechanism inside the stressed window; 3/n = "
-      "rule-of-three 95% upper bound on the violation rate. `violations` counts every listed pair in the window. "
-      "Rows not counted in m describe the whole captures (T1a's selectors).\n")
+      "rule-of-three 95% upper bound on the violation rate. n is the pre-registered exposure and sets the status; "
+      "`n_judged` counts those pairs that R1 or R2 actually evaluated (compatible or contradicted), `n_excused` the "
+      "rest (a frozen exclusion or item 4 (i)), and `rule_of_three_judged` is 3/n_judged, the bound the rules "
+      "actually earn. (c): n counts requests (distinct client spans), not attempts; its n_judged counts retried "
+      "matched pairs the rules evaluated. (d): the note gives a narrow count beside n (restart action to ready + 5 s). "
+      "`violations` counts every listed pair in the window. Rows not counted in m describe the whole captures "
+      "(T1a's selectors).\n")
     w(md(coverage.drop(columns=["counted_in_m"])))
     w("")
     w("## Violations\n")
@@ -1100,8 +1256,8 @@ def write_trackb_report(a, cfg, lock, commit, dirty, runtime, res, missing, list
         w("Not triggered: no R1 contradiction with client code 14.")
     w("")
     w("## K20 (Envoy)\n")
-    w("Pass condition (item 6): Envoy-generated codes appear only where there is no server span. Each non-OK "
-      "client RPC span is joined to the access log: its code is Envoy-generated when the caller's outbound line, or "
+    w("Pass condition (item 6): Envoy-generated codes appear only where there is no server span. Each in-scope "
+      "non-OK client RPC span is joined to the access log: its code is Envoy-generated when the caller's outbound line, or "
       "the callee sidecar's last inbound line, is a local reply (`response_code_details` other than `via_upstream`, "
       "and not a downstream-initiated end) carrying a code. A server span exists when a span of another service has "
       "the client span as parent. **UT lines are reported apart:** a proxy route timeout generates 14 while the "
@@ -1109,7 +1265,13 @@ def write_trackb_report(a, cfg, lock, commit, dirty, runtime, res, missing, list
       "pass condition is kept for every other Envoy-generated code. Full table in `k20.csv`; non-UT failing spans in "
       f"`k20_fail_rows.csv`.\n\n**K20 (non-UT Envoy codes): {agg['k20_status']}** ({agg['k20_envoy']} codes; "
       f"{agg['k20_fail']} with a server span). **UT (proxy route timeout), reported apart:** {agg['k20_ut']} codes, "
-      f"{agg['k20_ut_server']} with a server span.\n")
+      f"{agg['k20_ut_server']} with a server span. Non-OK client spans with no joined outbound line: "
+      f"{agg['k20_unjoined']}; K20 is PASS only if this is 0, otherwise inconclusive (an unjoined code could be "
+      "Envoy's). **Scope** (decisions log, fixed before any stress data): non-OK client spans on a route listed in "
+      "`track-b.json` (ob service-to-service calls through the sidecars); the same scope applies to the unjoined "
+      f"count. Outside it (in-pod health Check, OTel Export, unlisted calls): {agg['k20_excluded']} non-OK client "
+      f"spans, by (case, service, method, code): {_top(agg['k20_excluded_by'], 8)}. "
+      "**K20 is reported beside the G2-T1 verdict; it does not gate it.**\n")
     if len(k20):
         w(md(k20.head(40)))
     w("")
@@ -1146,8 +1308,9 @@ def write_trackb_report(a, cfg, lock, commit, dirty, runtime, res, missing, list
     if t1a is not None:
         w(f"T1a, read from `{a.t1a}` (report sha256 `{t1a['report_sha256'][:12]}…`): {t1a['line']}\n")
     w(md(g2_tab))
-    w("\nPlain PASS needs (a)-(d) all exposed and no violation in either stage (item 6). Health checks and slow HTTP "
-      "bodies are not applicable by construction (item 2).\n")
+    w("\nPlain PASS needs (a)-(d) all exposed in T1b and no violation in either stage (item 6). Health checks and "
+      "slow HTTP bodies are not applicable by construction (item 2). K20 and item 4 are stated in the line; K20 does "
+      "not gate it.\n")
     w(g2_line)
     (out / "report.md").write_text("\n".join(L) + "\n")
     print(tb_line)
@@ -1166,6 +1329,8 @@ def main() -> int:
     ap.add_argument("--trackb-cases", default=",".join(TRACKB_CASES),
                     help="set trackb: comma-separated <capture>/<n> (default: the T1b cases)")
     ap.add_argument("--t1a", type=Path, default=T1A_DIR, help="set trackb: the T1a output directory, for G2-T1")
+    ap.add_argument("--t1a-report-sha256", default="",
+                    help="set trackb: refuse a T1a report.md with another sha256 (guards a stale --t1a)")
     a = ap.parse_args()
     t0 = time.time()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -1182,8 +1347,13 @@ def main() -> int:
     missing = []
     if tb_run:
         want_cases = [c for c in a.trackb_cases.split(",") if c]
-        found = [a.trackb_root / c for c in want_cases if (a.trackb_root / c / "traces.csv").exists()]
-        missing = [c for c in want_cases if not (a.trackb_root / c / "traces.csv").exists()]
+        has_tr = lambda c: (a.trackb_root / c / "traces.csv").exists()  # noqa: E731
+        has_acc = lambda c: (a.trackb_root / c / ACCESS_LOG).exists()  # noqa: E731
+        found = [a.trackb_root / c for c in want_cases if has_tr(c) and has_acc(c)]
+        # export_case.sh always writes the access log: its absence is an incomplete export (case untested)
+        missing = [c + (" (capture missing)" if not has_tr(c) else
+                        f" (export incomplete: no {ACCESS_LOG}; case untested)")
+                   for c in want_cases if not (has_tr(c) and has_acc(c))]
         jobs = [("trackb", str(p)) for p in found]
         print("trackb cases:", [str(p) for p in found], "missing:", missing, flush=True)
     else:
@@ -1397,6 +1567,9 @@ def main() -> int:
         extra, tb_agg = trackb_rows(res, missing)
         cov += extra
     coverage = pd.DataFrame(cov)
+    for c in ("n_judged", "n_excused", "rule_of_three_judged"):
+        if c in coverage:
+            coverage[c] = coverage[c].astype(object).where(coverage[c].notna(), "")
 
     def cell(r):
         if not r.counted_in_m:
@@ -1451,7 +1624,12 @@ def main() -> int:
                     "sender_map": str(SENDER_MAP.relative_to(REPO)), "sender_map_sha256": sha256(SENDER_MAP),
                     "attribution": "off for verdicts (as T1a); on as a diagnostic only",
                     "trackb_root": str(a.trackb_root), "trackb_cases_requested": a.trackb_cases.split(","),
-                    "trackb_cases_missing": missing, "t1a_dir": str(a.t1a), "join_tolerance_us": JOIN_TOL_US,
+                    "trackb_cases_missing": missing, "t1a_dir": str(a.t1a),
+                    "t1a_report_sha256": sha256(a.t1a / "report.md") if (a.t1a / "report.md").exists() else "missing",
+                    "t1a_coverage_sha256": (sha256(a.t1a / "coverage.csv") if (a.t1a / "coverage.csv").exists()
+                                            else "missing"),
+                    "t1a_report_sha256_expected": a.t1a_report_sha256 or "not given",
+                    "narrow_restart_after_ready_us": NARROW_RESTART_US, "join_tolerance_us": JOIN_TOL_US,
                     "restart_window_after_ready_us": WIN_US})
         env.pop("hash_precheck")
     (a.out / "run.env.json").write_text(json.dumps(env, indent=1))

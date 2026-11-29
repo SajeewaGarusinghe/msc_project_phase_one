@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("g2_hunt", REPO / "scripts" / "g2_hunt.py")
 g2 = importlib.util.module_from_spec(_spec)
+sys.modules["g2_hunt"] = g2  # so the process pool can pickle g2.one (forked workers inherit sys.modules)
 _spec.loader.exec_module(g2)
 
 T0 = 1_795_943_000_000_000  # us
@@ -37,6 +39,14 @@ def test_a_table_that_differs_from_its_lock_is_refused(tmp_path, monkeypatch):
     bad.write_text("track-b.json sha256 " + "0" * 64 + " locked ...")
     monkeypatch.setattr(g2, "TRACKB_LOCK", bad)
     with pytest.raises(SystemExit):
+        g2.load_table("trackb")
+
+
+def test_trackb_table_must_also_equal_track_a_lock(tmp_path, monkeypatch):
+    bad = tmp_path / "track-a.lock"
+    bad.write_text("1" * 64)
+    monkeypatch.setattr(g2, "LOCK", bad)
+    with pytest.raises(SystemExit, match="track-a.lock"):
         g2.load_table("trackb")
 
 
@@ -114,7 +124,10 @@ def test_item4_iii_join_failure_is_a_violation():
 
 
 def test_item4_iv_narrowing_only_without_any_access_log():
-    v, lab = g2.item4_verdict(False, 0, False, "")
+    # review fix 3: not reachable on Track B (no allow_iv): a missing log is an incomplete export
+    with pytest.raises(ValueError, match="not reachable on Track B"):
+        g2.item4_verdict(False, 0, False, "")
+    v, lab = g2.item4_verdict(False, 0, False, "", allow_iv=True)  # T1a-type sets only
     assert v == lab == g2.ITEM4_14_NOLOG
     assert "no access-log artefact" in v and "whole capture" in v
     # a UT marker can only exist with a log; with a log, the narrowing branch is never reached
@@ -162,11 +175,14 @@ PAIRS = {
 }
 
 
-def _write_case(root: Path, kind: str = "proxy_timeout", with_log: bool = True, amb: bool = False) -> Path:
+def _write_case(root: Path, kind: str = "proxy_timeout", with_log: bool = True, amb: bool = False,
+                drop: frozenset = frozenset()) -> Path:
     case = root / "trackb-ob" / f"stress_{kind}" / "1"
     case.mkdir(parents=True)
     rows, acc = [], []
     for i, (name, (cd, sd, cc, sc, fl, det, att)) in enumerate(PAIRS.items()):
+        if name in drop:
+            continue
         t = T0 + 30_000_000 + i * 1_000_000  # inside the window below
         tr = "abcdef0123456789"[i]
         r, c, s = _hex(i, 1), _hex(i, 2), _hex(i, 3)
@@ -190,13 +206,17 @@ def _write_case(root: Path, kind: str = "proxy_timeout", with_log: bool = True, 
     pd.DataFrame(rows).to_csv(case / "traces.csv", index=False)
     if with_log:
         (case / g2.ACCESS_LOG).write_text("".join(json.dumps(x) + "\n" for x in acc))
-    acts = {"proxy_timeout": ("virtualservice_timeout_applied", "virtualservice_timeout_deleted"),
-            "retries": ("envoyfilter_unavailable_applied", "envoyfilter_unavailable_deleted"),
-            "retries_pertry": ("virtualservice_retries_applied", "virtualservice_retries_deleted")}[kind]
     st = {"plan": {"kind": kind, "target": CUR},
-          "window": {"start": T0 / 1e6, "end": T0 / 1e6 + 100, "nominal_inject_time": T0 / 1e6 + 20},
-          "actions": [{"t": T0 / 1e6 + 20, "action": acts[0], "details": None},
-                      {"t": T0 / 1e6 + 60, "action": acts[1], "details": None}]}
+          "window": {"start": T0 / 1e6, "end": T0 / 1e6 + 100, "nominal_inject_time": T0 / 1e6 + 20}}
+    if kind == "restart":  # one event: restart at +29.5 s, ready at +31 s (narrow window to +36 s)
+        st["actions"] = [{"t": T0 / 1e6 + 29.5, "action": "rollout_restart", "details": {"event": 0}},
+                         {"t": T0 / 1e6 + 31, "action": "ready", "details": {"event": 0}}]
+    else:
+        acts = {"proxy_timeout": ("virtualservice_timeout_applied", "virtualservice_timeout_deleted"),
+                "retries": ("envoyfilter_unavailable_applied", "envoyfilter_unavailable_deleted"),
+                "retries_pertry": ("virtualservice_retries_applied", "virtualservice_retries_deleted")}[kind]
+        st["actions"] = [{"t": T0 / 1e6 + 20, "action": acts[0], "details": None},
+                         {"t": T0 / 1e6 + 60, "action": acts[1], "details": None}]
     (case / "stress.json").write_text(json.dumps(st))
     return case
 
@@ -209,7 +229,14 @@ def _by_name(res) -> dict:
 
 def test_access_log_join_by_traceparent_and_time(tmp_path):
     case = _write_case(tmp_path)
-    acc = g2.read_access(case / g2.ACCESS_LOG, json.loads(g2.SENDER_MAP.read_text()))
+    f = case / g2.ACCESS_LOG
+    x = _access("outbound", "frontend", "a", _hex(77, 2), T0)
+    x["direction"] = "unknown"
+    y = _access("outbound", "frontend", "a", _hex(77, 2), T0)
+    y["access"]["traceparent"] = None
+    f.write_text(f.read_text() + json.dumps(x) + "\n" + json.dumps(y) + "\n")
+    acc = g2.read_access(f, json.loads(g2.SENDER_MAP.read_text()))
+    assert acc.attrs["drops"]["direction_unknown"] == 1 and acc.attrs["drops"]["no_traceparent"] == 1
     assert set(acc.service) == {FE, CUR}
     # Envoy-generated: UT (twice: one far away in time), UF, UH; never DC (the client's own cancel)
     assert acc.ut.sum() == 2 and acc.envoy_generated.sum() == 4
@@ -242,6 +269,8 @@ def test_case_with_access_log(tmp_path):
     assert c["viol_window"] == 4
     assert sum(c["item4_all"].values()) == 3
     assert res["tb"]["join"]["with_outbound_line"] == len(PAIRS) - 1
+    # review fix 4: UT is excused by item 4 (i); UF (VIOLATION) and UH (R1 compatible) were judged
+    assert (c["n_mech_judged"], c["n_mech_excused"]) == (2, 1)
 
 
 def test_k20_reports_ut_apart_and_keeps_the_condition_for_other_codes(tmp_path):
@@ -251,19 +280,53 @@ def test_k20_reports_ut_apart_and_keeps_the_condition_for_other_codes(tmp_path):
     assert agg["k20_status"] == "FAIL" and agg["k20_fail"] == 2   # UF and UH, each with a server span
     assert sorted(f["generated_by"] for f in agg["k20_fail_rows"]) == [
         "envoy_outbound:UF/upstream_reset_before_response_started", "envoy_outbound:UH/no_healthy_upstream"]
+    assert agg["k20_unjoined"] == 1  # code14_unjoined; a found FAIL stands regardless
     cov = pd.DataFrame(rows)
     assert cov.category.str.startswith("K20, UT lines").any()
 
 
-def test_case_without_access_log_takes_item4_iv(tmp_path):
-    res = g2.one(("trackb", str(_write_case(tmp_path, with_log=False))))
-    p = _by_name(res)
-    for n in ("ut_timeout", "code14_no_ut", "code14_unjoined"):
-        assert p[n].v_r1 == g2.ITEM4_14_NOLOG
-    assert p["plain_r1_fail"].v_r1 == "VIOLATION"
-    assert res["tb"]["cat"]["n_mech_listed"] == 4  # code 14, origin unchecked (disclosed in mech_desc)
-    assert "no access log" in res["tb"]["cat"]["mech_desc"]
-    assert all(k[0] == "no_access_log" for k in res["tb"]["k20"])
+def test_trackb_case_without_access_log_is_refused_not_narrowed(tmp_path):
+    # review fix 3: item 4 (iv) is not reachable on Track B
+    with pytest.raises(ValueError, match="export incomplete"):
+        g2.one(("trackb", str(_write_case(tmp_path, with_log=False))))
+
+
+def test_k20_inconclusive_when_a_non_ok_client_span_is_unjoined(tmp_path):
+    # review fix 2: no non-UT failure, but one non-OK client span has no outbound line -> not PASS
+    res = g2.one(("trackb", str(_write_case(tmp_path / "a", drop=frozenset({"code14_no_ut", "uh_with_server"})))))
+    _, agg = g2.trackb_rows([res], [])
+    assert agg["k20_fail"] == 0 and agg["k20_unjoined"] == 1
+    assert agg["k20_status"] == "inconclusive (1 unjoined non-OK)"
+    res = g2.one(("trackb", str(_write_case(tmp_path / "b", drop=frozenset(
+        {"code14_no_ut", "uh_with_server", "code14_unjoined"})))))
+    _, agg = g2.trackb_rows([res], [])
+    assert agg["k20_unjoined"] == 0 and agg["k20_status"].startswith("PASS")
+
+
+def test_item4_i_needs_every_joined_outbound_line_to_carry_ut(tmp_path):
+    case = _write_case(tmp_path)
+    f = case / g2.ACCESS_LOG
+    extra = _access("outbound", "frontend", "a", _hex(0, 2), T0 + 30_000_010, "-", "via_upstream", 14)
+    f.write_text(f.read_text() + json.dumps(extra) + "\n")
+    p = _by_name(g2.one(("trackb", str(case))))
+    assert p["ut_timeout"].v_r1 == "VIOLATION" and "(ii)" in p["ut_timeout"].item4
+
+
+def test_restart_narrow_count_beside_the_preregistered_one(tmp_path):
+    res = g2.one(("trackb", str(_write_case(tmp_path, kind="restart"))))
+    c = res["tb"]["cat"]
+    assert c["category"] == g2.CAT_D
+    assert c["n_mech_listed"] == len(PAIRS)       # action .. ready + 60 s: every pair
+    assert c["n_restart_narrow_listed"] == 6      # action .. ready + 5 s: client starts at +30..+35 s
+    rows, _ = g2.trackb_rows([res], [])
+    d = [r for r in rows if r["category"] == g2.CAT_D][0]
+    assert d["status"] == "tested" and d["n_listed_pairs"] == len(PAIRS) and "narrow count" in d["note"]
+
+
+def test_export_incomplete_capture_is_untested(tmp_path):
+    rows, _ = g2.trackb_rows([], ["stress_proxy_timeout/1 (export incomplete: no istio-proxy-access.jsonl; case untested)"])
+    a = [r for r in rows if r["category"] == g2.CAT_A][0]
+    assert a["status"].startswith("untested: export incomplete")
 
 
 def test_retries_exposure_via_attempt_count_labelled(tmp_path):
@@ -280,10 +343,12 @@ def test_retries_exposure_via_attempt_count_labelled(tmp_path):
 def test_retries_exposure_via_amb_from_pertry(tmp_path):
     a = g2.one(("trackb", str(_write_case(tmp_path / "a", kind="retries_pertry", amb=True))))
     b = g2.one(("trackb", str(_write_case(tmp_path / "b", kind="retries"))))
-    assert a["tb"]["cat"]["amb_listed_in_window"] == 2
+    # review fix 1: one request with two attempts is n = 1 (distinct client spans), not 2 server spans
+    assert a["tb"]["cat"]["amb_listed_in_window"] == 1
+    assert a["tb"]["cat"]["amb_server_spans_listed_in_window"] == 2
     rows, _ = g2.trackb_rows([a, b], [])
     cc = [r for r in rows if r["category"] == g2.CAT_C][0]
-    assert cc["n_listed_pairs"] == 2 and "AMB_REUSED_CTX" in cc["note"].split("||")[0]
+    assert cc["n_listed_pairs"] == 1 and "AMB_REUSED_CTX" in cc["note"].split("||")[0]
 
 
 def test_trackb_rows_and_g2_line(tmp_path):
@@ -292,19 +357,37 @@ def test_trackb_rows_and_g2_line(tmp_path):
     cov = pd.DataFrame(rows)
     a = cov[cov.category == g2.CAT_A].iloc[0]
     assert a.status == "tested" and a.n_listed_pairs == 3 and a.violations == 4
+    assert (a.n_judged, a.n_excused, a.rule_of_three_judged) == (2, 1, g2.rule3(2))
     b = cov[cov.category == g2.CAT_B].iloc[0]
     assert b.status == "untested: capture missing"
     i4 = cov[cov.category.str.startswith("pre-registered response")].iloc[0]
     assert i4.n_listed_pairs == 1 and i4.violations == 2  # (i) applied once; (ii) and (iii) are violations
     t1a = {"line": "**G2-T1a: PASS (2 of 4 categories tested)**", "passed": True, "k": 2, "m": 4,
-           "coverage": pd.DataFrame([{"category": "R2 non-OK pairs / Envoy (K20)", "set": "dev", "status": "tested",
-                                      "n_listed_pairs": 104}])}
+           "coverage": pd.DataFrame([
+               {"category": "R2 non-OK pairs / Envoy (K20)", "set": "dev", "status": "tested", "n_listed_pairs": 104},
+               {"category": "first calls after a restart", "set": "dev", "status": "tested", "n_listed_pairs": 8262},
+               {"category": "retries", "set": "dev", "status": "absent", "n_listed_pairs": 0}])}
     line, tab = g2.g2_t1_line(t1a, cov, tb_pass=False, k20=agg["k20_status"], k20_fail=agg["k20_fail"],
-                              item4=1, k20_ut=agg["k20_ut"])
+                              item4=1, k20_ut=agg["k20_ut"], k20_unjoined=agg["k20_unjoined"],
+                              cases_note="cases missing or untested: stress_client_cancel/1 (capture missing)")
     assert line.startswith("**G2-T1 (T1a + T1b): FAIL (2 of 5 categories tested)")
-    assert "K20 FAIL" in line and "UT reported apart: 1" in line and "item 4 applied to 1" in line
+    assert "K20 (reported, not gating) FAIL" in line and "UT reported apart: 1" in line
+    assert "item 4 applied to 1" in line and "unjoined non-OK client spans 1" in line
+    assert "stress_client_cancel/1 (capture missing)" in line
+    # review fix 6: T1a read from its coverage.csv, and the (d) reading stated
+    d = tab[tab.category == g2.CAT_D].iloc[0]
+    assert "n=8262" in d.T1a and "not counted toward (d)" in d.T1a and not d.tested
+    assert "retries — dev: absent n=0" in tab[tab.category == g2.CAT_C].iloc[0].T1a
     plain, _ = g2.g2_t1_line(t1a, cov.assign(status="tested"), tb_pass=True, k20="PASS", k20_fail=0, item4=0)
-    assert plain == "**G2-T1 (T1a + T1b): PASS; K20 PASS**"
+    assert plain == "**G2-T1 (T1a + T1b): PASS; K20 (reported, not gating) PASS; unjoined non-OK client spans 0**"
+
+
+def test_read_t1a_refuses_a_stale_report(tmp_path):
+    (tmp_path / "report.md").write_text("**G2-T1a: PASS (2 of 4 categories tested)**\n")
+    (tmp_path / "coverage.csv").write_text("category,set,status,n_listed_pairs\n")
+    assert g2.read_t1a(tmp_path, g2.sha256(tmp_path / "report.md"))["passed"]
+    with pytest.raises(SystemExit, match="stale"):
+        g2.read_t1a(tmp_path, "0" * 64)
 
 
 def test_route_drop_check_counts_routes_left(tmp_path):
@@ -312,7 +395,21 @@ def test_route_drop_check_counts_routes_left(tmp_path):
     L = pd.DataFrame({"route": ["frontendservice>currencyservice/Convert"], "v_r1": ["VIOLATION"], "v_r2": ["compatible"]})
     d = {r["rule"]: r for r in g2.route_drop_check(L, cfg.routes, tmp_path)}
     assert d["R1"]["routes_left"] == 10 and d["R2"]["routes_left"] == 11
-    assert d["R1"]["dropped"] is False
+    # no T1a margins.csv in tmp_path: flagged, not silently NaN
+    assert d["R1"]["dev_coverage_left"] == "n/a: T1a margins.csv missing"
+    assert str(d["R1"]["dropped"]).startswith("unknown")
+    pd.DataFrame([{"set": "dev", "route": f"{k[0]}>{k[1]}/{k[2]}", "r1_applied": 100, "listed_pairs": 100}
+                  for k in cfg.routes]).to_csv(tmp_path / "margins.csv", index=False)
+    d = {r["rule"]: r for r in g2.route_drop_check(L, cfg.routes, tmp_path)}
+    assert d["R1"]["dropped"] is False and d["R1"]["dev_coverage_left"] == round(10 / 11, 4)
+
+
+def test_route_drop_check_flags_unfrozen_pairs(tmp_path):
+    cfg = g2.load_table("trackb")
+    L = pd.DataFrame({"route": ["frontendservice>currencyservice/Convert"], "v_r1": ["UNFROZEN_EXCLUSION:x/y"],
+                      "v_r2": ["compatible"]})
+    d = {r["rule"]: r for r in g2.route_drop_check(L, cfg.routes, tmp_path)}
+    assert d["R1"]["unfrozen_pairs"] == 1 and d["R1"]["unfrozen_routes"] == "frontendservice>currencyservice/Convert"
 
 
 def test_item4_iii_names_a_caller_log_gap_but_stays_a_violation(tmp_path):
@@ -331,3 +428,71 @@ def test_item4_iii_names_a_caller_log_gap_but_stays_a_violation(tmp_path):
     assert "(iii)" in p["ut_timeout"].item4 and "outside the caller sidecar's logged span" in p["ut_timeout"].item4
     fe = [c for c in res["tb"]["access_coverage"] if c["workload"] == "frontend"][0]
     assert fe["starts_late_s"] > 3
+
+
+def test_main_marks_an_export_incomplete_case_untested_and_names_it_in_the_g2_line(tmp_path, monkeypatch):
+    _write_case(tmp_path)                                    # stress_proxy_timeout/1, complete
+    _write_case(tmp_path, kind="retries", with_log=False)    # stress_retries/1, export incomplete
+    t1a = tmp_path / "t1a"
+    t1a.mkdir()
+    (t1a / "report.md").write_text("**G2-T1a: PASS (2 of 4 categories tested)**\n")
+    (t1a / "coverage.csv").write_text("category,set,status,n_listed_pairs\n")
+    out = tmp_path / "out"
+    monkeypatch.setattr("sys.argv", ["g2_hunt.py", "--sets", "trackb", "--trackb-root", str(tmp_path / "trackb-ob"),
+                                     "--trackb-cases", "stress_proxy_timeout/1,stress_retries/1", "--out", str(out),
+                                     "--workers", "1", "--t1a", str(t1a),
+                                     "--t1a-report-sha256", g2.sha256(t1a / "report.md")])
+    assert g2.main() == 0
+    env = json.loads((out / "run.env.json").read_text())
+    assert env["trackb_cases_missing"] == ["stress_retries/1 (export incomplete: no istio-proxy-access.jsonl; "
+                                           "case untested)"]
+    assert env["t1a_report_sha256"] == g2.sha256(t1a / "report.md")
+    cov = pd.read_csv(out / "coverage.csv", keep_default_na=False)
+    assert cov[cov.category == g2.CAT_C].status.iloc[0].startswith("untested: export incomplete")
+    rep = (out / "report.md").read_text()
+    line = [x for x in rep.splitlines() if x.startswith("**G2-T1 (T1a + T1b)")][0]
+    assert "stress_retries/1 (export incomplete" in line and "non-default case list" in line
+    assert "does not gate it" in rep
+
+
+def _add_spans(case: Path, rows: list[dict]) -> None:
+    tr = pd.read_csv(case / "traces.csv", dtype=str, keep_default_na=False)
+    pd.concat([tr, pd.DataFrame(rows)], ignore_index=True).to_csv(case / "traces.csv", index=False)
+
+
+K20_CLEAN = frozenset({"code14_no_ut", "uh_with_server", "code14_unjoined"})
+
+
+def test_k20_scope_an_export_span_with_a_non_ok_code_does_not_block_pass(tmp_path):
+    case = _write_case(tmp_path, drop=K20_CLEAN)
+    t = T0 + 40_000_000
+    _add_spans(case, [_span(_hex(88, 1), "", FE, "Export", "opentelemetry.proto.collector.trace.v1.TraceService/Export",
+                            t, 3000, "14", trace="8")])  # unjoined, non-OK, but not a listed route
+    res = g2.one(("trackb", str(case)))
+    assert res["tb"]["k20_excluded_nonok"] == 1
+    assert res["tb"]["k20_excluded_by"] == {(FE, "Export", 14): 1}
+    rows, agg = g2.trackb_rows([res], [])
+    assert agg["k20_unjoined"] == 0 and agg["k20_status"].startswith("PASS")
+    k = [r for r in rows if r["category"].startswith("K20: ")][0]
+    assert "outside the scope" in k["note"] and "'Export', 14" in k["note"]  # reported, not lost
+
+
+def test_k20_scope_a_listed_route_unjoined_non_ok_gives_inconclusive(tmp_path):
+    case = _write_case(tmp_path, drop=K20_CLEAN)
+    t = T0 + 40_000_000
+    _add_spans(case, [_span(_hex(89, 1), "", FE, "", "frontend", t, 9000, trace="7"),
+                      _span(_hex(89, 2), _hex(89, 1), FE, "Convert", OP, t + 10, 3000, "14", trace="7")])
+    res = g2.one(("trackb", str(case)))  # frontend -> currency Convert is listed; no access-log line, no server span
+    _, agg = g2.trackb_rows([res], [])
+    assert agg["k20_unjoined"] == 1 and agg["k20_excluded"] == 0
+    assert agg["k20_status"] == "inconclusive (1 unjoined non-OK)"
+
+
+def test_k20_scope_requires_the_listed_callee_when_a_server_span_exists(tmp_path):
+    case = _write_case(tmp_path, drop=K20_CLEAN)
+    t = T0 + 40_000_000  # frontend 'Convert' answered by another service: not the listed route
+    _add_spans(case, [_span(_hex(90, 1), "", FE, "", "frontend", t, 9000, trace="6"),
+                      _span(_hex(90, 2), _hex(90, 1), FE, "Convert", OP, t + 10, 3000, "14", trace="6"),
+                      _span(_hex(90, 3), _hex(90, 2), "shippingservice", "Convert", "/" + OP, t + 20, 900, trace="6")])
+    res = g2.one(("trackb", str(case)))
+    assert res["tb"]["k20_excluded_by"] == {(FE, "Convert", 14): 1}
