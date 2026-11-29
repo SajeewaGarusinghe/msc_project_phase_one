@@ -12,7 +12,7 @@ Sensitivity analyses:
    answer 11).
 5. Token parity on E2: D2/D4 ratio of mean tokens per cell with a case-paired bootstrap; flagged
    outside [0.95, 1.05] beside every D4-D2 comparison.
-6. D2 reading H: **placeholder** (:func:`reading_h`), not frozen yet.
+6. D2 reading H (:func:`reading_h`), frozen in the D2 specification on 29 Nov 2026.
 7. Run-to-run variance from the repeats.
 Plus: the case-weighted pool, the template-level bootstrap, the 11-cluster merged structure for
 H1, H1b and H3 (review change 10), WCU percentile-t intervals for every confirmatory estimand
@@ -49,25 +49,79 @@ def desc(name, cf, cfg, **cols) -> list[dict]:
 
 
 # ------------------------------------------------------------------ 6. reading H (placeholder)
-def reading_h(d0_ranking: list[str], case_view) -> list[str]:
-    """PLACEHOLDER: D2 reading H re-ranks E1's D0 rankings offline.
+def reading_h(d0_ranking: list[str], claims: dict, params: dict, gamma: float = 2.0) -> list[str]:
+    """D2 reading H (D2 specification draft 3, section 6, frozen 29 Nov 2026): VeriTrail-RCA's
+    re-ranking (Eq. 2) applied offline to D0's submitted ranking with D2's frozen claims.
 
-    TODO(D2 spec): the algorithm is not frozen. Review answer 9 requires it to be written as
-    pseudocode (input ranking, the checks, the re-rank rule and tie-breaks) in
-    ``10-implementation/specs/D2-consistency-verifier.md`` before G3; implement it here from that
-    text, then remove this placeholder. Until then the sensitivity table reports "not implemented".
-    """
-    raise NotImplementedError("D2 reading H is not frozen: see the D2 specification (TODO, G3)")
+    ``claims`` is ``comparators.d2_claims`` output (or its compact form) for the run's variant;
+    ``params`` is D2's frozen parameter set. Rank-linear priors stand in for token-logit priors;
+    E+ counts unrefuted claims per modality (a metric claim always supports), E- counts refuted
+    application claims; score = pi * (1 + E+) / (1 + E+ + gamma * E-); stable sort, so ties keep
+    D0's order. No refinement round."""
+    from provrca_bench.arms.comparators import _first, d2_refuted
+    from provrca_bench.framebench.case import trace_name
+    from provrca_bench.scoring.score import service_ranking
+    services = service_ranking(d0_ranking)        # candidate namespace, as scored
+    k = len(services)
+    if k == 0:
+        return []
+    refuted = d2_refuted(claims, params)
+    total = k * (k + 1) / 2
+    scored = []
+    for pos, s in enumerate(services):
+        prior = (k - pos) / total
+        ep = em = 0
+        ts = trace_name(s)                            # claims use trace names
+        z = claims.get("zcum", {}).get(ts)
+        if z is not None and _first(z >= params["traces"]["z_m"]) is not None:
+            ep += 1                                           # metric anomaly supports
+        for mod in ("traces", "logs"):
+            if ts not in claims.get(mod, {}):
+                continue
+            x = claims[mod][ts]
+            p = params[mod]
+            if mod == "traces":
+                import numpy as np
+                ind = (np.nan_to_num(x["rl"]) >= p["r_lat"]) | (np.nan_to_num(x["de"], nan=-1.0) >= p["e_err"])
+            else:
+                ind = (x["cnt"] >= p["r_log"] * (x["pre"] + 1)) & (x["cnt"] >= p["n_log"])
+            if _first(ind) is None:
+                continue                                      # no claim in this modality
+            if (ts, mod) in refuted:
+                em += 1
+            else:
+                ep += 1
+        scored.append((prior * (1 + ep) / (1 + ep + gamma * em), pos, s))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    return [s for _, _, s in scored]
 
 
 def reading_h_table(df, cases, cfg) -> pd.DataFrame:
-    try:
-        reading_h([], None)
-    except NotImplementedError as e:
+    """Reading H needs D2's claims for each D0 run's variant (``cfg['d2_claims_cache']``: a pickle
+    {(case_id, variant): claims}, built with ``scripts/p4_d2_tune.py``'s compact form). Without it
+    the table says so; it never invents a result."""
+    import pickle
+    from pathlib import Path
+    path = cfg.get("d2_claims_cache")
+    n = int(((df.arm == "D0") & (df["mode"] == "M2")).sum())
+    if not path or not Path(path).exists():
         return pd.DataFrame([{"analysis": "D2 reading H (offline re-rank of E1 D0 rankings)",
-                              "status": "not implemented", "reason": str(e),
-                              "d0_runs_available": int(((df.arm == "D0") & (df["mode"] == "M2")).sum())}])
-    raise AssertionError("unreachable")
+                              "status": "claims cache not supplied", "d0_runs_available": n}])
+    from provrca_bench.arms.comparators import load_d2_params
+    claims = pickle.loads(Path(path).read_bytes())
+    params, sha = load_d2_params(Path(cfg.get("d2_params", "config/comparators/d2.json")))
+    rows = []
+    d0 = df[(df.arm == "D0") & (df["mode"] == "M2")]
+    for r in d0.itertuples():
+        c = claims.get((r.case_id, r.variant))
+        if c is None:
+            continue
+        import json as _json
+        ranks = _json.loads(r.ranks_json)
+        new = reading_h(ranks, c, params)
+        rows.append({"case_id": r.case_id, "variant": r.variant,
+                     "d0_top": (ranks or [None])[0], "h_top": (new or [None])[0]})
+    return pd.DataFrame(rows) if rows else pd.DataFrame([{"analysis": "D2 reading H", "status": "no D0 run has cached claims", "d0_runs_available": n}])
 
 
 # ------------------------------------------------------------------ 1. T1 AUC caveat

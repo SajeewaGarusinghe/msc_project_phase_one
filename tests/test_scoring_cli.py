@@ -134,9 +134,28 @@ def test_sensitivity_tables_have_no_p_values(study):
     assert set(merged.G.astype(int)) == {11}
 
 
-def test_reading_h_is_a_marked_placeholder(study):
+def test_reading_h_without_claims_says_so(study):
     t = table(study["out"], "T24_S6_reading_h.csv")
-    assert t.iloc[0].status == "not implemented"
+    assert t.iloc[0].status == "claims cache not supplied"
+
+
+def test_reading_h_reranks_by_veritrail_score():
+    """Frozen algorithm (D2 spec section 6): a refuted application claim demotes its service."""
+    import numpy as np
+    from provrca_bench.scoring.sensitivity import reading_h
+    params = {"traces": dict(z_m=20, r_lat=3, e_err=0.1, delta_max=float("inf"), delta_c=float("inf")),
+              "logs": dict(z_m=3, r_log=2, n_log=5, delta_max=float("inf"), delta_c=float("inf"))}
+    nb = 4
+    claims = {"zcum": {"paymentservice": np.zeros(nb), "currencyservice": np.full(nb, 50.0)},
+              "callers": {},
+              "traces": {"paymentservice": {"rl": np.full(nb, 5.0), "de": np.zeros(nb)},   # claim, no metric: refuted
+                         "currencyservice": {"rl": np.full(nb, 5.0), "de": np.zeros(nb)}},  # claim with metric support
+              "logs": {}}
+    # D0 put payment first; payment's trace claim is refuted, currency's is supported -> currency first
+    assert reading_h(["paymentservice", "currencyservice"], claims, params) == ["currencyservice", "paymentservice"]
+    # no claims at all: order kept (stable)
+    assert reading_h(["emailservice", "adservice"], {"zcum": {}, "traces": {}, "logs": {}, "callers": {}}, params) == ["emailservice", "adservice"]
+    assert reading_h([], claims, params) == []
 
 
 def test_two_runs_give_identical_manifests(study):
