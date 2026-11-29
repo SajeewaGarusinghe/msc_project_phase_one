@@ -2,16 +2,103 @@
 # call run_capture. Optional hooks, defined by the caller as shell functions:
 #   stress_setup     before the collector restart and the window (e.g. a patched loadgen); it may
 #                    set PLANNED_START (unix s) to fix the window start in advance
-#   stress_inject    run in the background at INJECT (may sleep and act several times)
+#   stress_inject    run in the background at INJECT - INJECT_LEAD (default 0; the scripted
+#                    injector needs a lead for its preflight and then execs at INJECT itself)
 #   stress_teardown  after the log export (restores the normal deployment)
 # A hook records what it did with `stress_note ACTION [json-details]` (stress-actions.jsonl).
 # FOLLOW_LOGS=1 (the default since 29 Nov; 0 turns it off) follows every container's log live (`kubectl logs -f`), including pods created
 # during the capture, so streams of pods deleted during the window survive.
 # Writes RAW=$OUT/capture-<ts>/ with window.json; prints its path.
+# Decisions log "Incident validity rules" (29 Nov): decision 1, every capture starts fresh
+# (fresh_start: all 11 OB deployments restarted, FRESH_LOAD_S >= 300 s under load, the collector
+# restart last, then the START gate, recorded in window.json; no conditional memory-guard
+# restart); decision 2, a collector-lag poller runs from before START to the end
+# (collector-lag.jsonl) for export_case.sh's validity rule. A declared fault: FAULT_TYPE,
+# FAULT_TARGET, FAULT_DURATION (window.json "fault"); a re-run: RERUN_OF (the invalid capture's
+# RAW) and RERUN_INDEX.
 
 stress_note() {   # ACTION [DETAILS_JSON]
   python3 -c 'import json,sys,time; print(json.dumps({"t": time.time(), "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "action": sys.argv[1], "details": json.loads(sys.argv[2]) if len(sys.argv) > 2 else None}))' \
     "$@" >> "$RAW/stress-actions.jsonl"
+}
+
+# ---- decision 3 / decision 2 (decisions log 2026-11-29, "Disk and socket faults") -------------
+# chaos_process_check KIND NAME: poll the chaos object until trackb.fault_check passes (the fault
+# process ran: StressChaos startTime after 1970 and a uid; NetworkChaos AllInjected) or 40 s pass;
+# keeps $RAW/chaos-status-NAME.json and $RAW/fault-check-NAME.json and notes the result.
+chaos_process_check() {   # KIND NAME [ISSUED_EPOCH]
+  local kind=$1 name=$2 issued=${3:-} r=fail
+  for _ in $(seq 20); do
+    sleep 2
+    k -n ob get "$kind" "$name" -o json > "$RAW/chaos-status-$name.json" 2>/dev/null || continue
+    if "$PY" -m provrca_bench.trackb.fault_check "$RAW/chaos-status-$name.json" ${issued:+--issued "$issued"} > "$RAW/fault-check-$name.json"; then r=pass; break; fi
+  done
+  stress_note fault_process_check "{\"object\": \"$kind/$name\", \"result\": \"$r\"}"
+  [ "$r" = pass ]
+}
+# fault_inject_stressng FAULT TARGET DURATION_S: the scripted injector (disk, socket) inside a
+# capture's stress_inject hook (set INJECT_LEAD=60: the preflight runs first, the exec happens at
+# INJECT, decision 3); blocks for the fault. It reuses the capture's lock (cluster_lock nested).
+# $RAW/injector-FAULT/injector.json is the action log; export_case.sh takes inject_time from it.
+fault_inject_stressng() {
+  local d="$RAW/injector-$1"
+  stress_note injector_exec "{\"fault\": \"$1\", \"target\": \"$2\", \"duration_s\": $3}"
+  PROM_URL=${PROM_URL:-} "$TRACKB/scripts/inject_stressng.sh" "$1" "$2" "$3" "$d" --start-at "$INJECT" || true
+  "$PY" -m provrca_bench.trackb.fault_check "$d/injector.json" > "$RAW/fault-check-injector-$1.json" || true
+  stress_note injector_done "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({"valid": d["valid"], "inject_time": d["epochs"].get("inject_time"), "invalid_reasons": d["invalid_reasons"], "cleanup_verified": (d.get("cleanup") or {}).get("verified")}))' "$d/injector.json" 2>/dev/null || echo '{"valid": false, "error": "no injector.json"}')"
+}
+# has_fault_artefacts [RAW]: a chaos manifest, chaos status, injector log or declared fault exists
+has_fault_artefacts() {
+  local r=${1:-$RAW}
+  compgen -G "$r/applied-hog*.yaml" >/dev/null || compgen -G "$r/chaos-status-*.json" >/dev/null \
+    || compgen -G "$r/injector-*" >/dev/null || compgen -G "$r/fault-check-*.json" >/dev/null \
+    || { [ -f "$r/window.json" ] && python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("fault") else 1)' "$r/window.json"; }
+}
+# faults_all_ran: fail (1) if any fault check of this capture failed or none was made
+faults_all_ran() {   # [RAW]
+  local f bad=0 n=0 r=${1:-$RAW}
+  for f in "$r"/fault-check-*.json; do
+    [ -e "$f" ] || continue; n=$((n + 1))
+    grep -q '"result": "pass"' "$f" || { echo "fault process check failed: $f" >&2; bad=1; }
+  done
+  [ "$n" -gt 0 ] || { echo "no fault process check in $r" >&2; bad=1; }
+  return $bad
+}
+
+# fresh_start (decision 1): restart every OB deployment but the load generator (11), wait for the
+# rollouts, then FRESH_LOAD_S (>= 300) s under load. Writes $RAW/fresh-start.json.
+fresh_start() {
+  local load=${FRESH_LOAD_S:-300} t0 deps
+  [ "$load" -ge 300 ] || { echo "FRESH_LOAD_S=$load < 300 (decision 1)" >&2; exit 1; }
+  deps=$(k -n ob get deploy -o name | grep -v '/loadgenerator$')
+  [ "$(echo "$deps" | wc -l)" = 11 ] || { echo "expected 11 OB deployments besides loadgenerator: $deps" >&2; exit 1; }
+  log "fresh start: rollout restart of the 11 OB deployments, then ${load}s under load"
+  t0=$(date +%s)
+  for d in $deps; do k -n ob rollout restart "$d" >/dev/null; done
+  for d in $deps; do k -n ob rollout status "$d" --timeout=600s >/dev/null; done
+  local ready; ready=$(date +%s)
+  sleep "$load"
+  python3 -c 'import json,sys; print(json.dumps({"deployments": sys.argv[1].split(), "restarted_at": int(sys.argv[2]), "rolled_out_at": int(sys.argv[3]), "load_s": int(sys.argv[4])}))' \
+    "$(echo $deps | sed 's|deployment.apps/||g')" "$t0" "$ready" "$load" > "$RAW/fresh-start.json"
+}
+_prom_forward() {   # PROM_URL for the gate (and later checks) while the capture runs
+  local port=$((19100 + RANDOM % 800))
+  k -n monitoring port-forward svc/prometheus-server "$port:80" > /dev/null 2>&1 8>&- &
+  PROM_PF=$!; PROM_URL="http://127.0.0.1:$port"
+  for _ in $(seq 30); do curl -sf "$PROM_URL/-/ready" >/dev/null && return 0; sleep 1; done
+  echo "prometheus port-forward not ready" >&2; exit 1
+}
+_prom_stop() { [ -n "${PROM_PF:-}" ] && { pkill -P "$PROM_PF" 2>/dev/null; kill "$PROM_PF" 2>/dev/null || true; }; return 0; }
+# _lag_poll (decision 2): every 15 s, now - the newest span end in the collector file's last line
+_lag_poll() {
+  while [ ! -f "$RAW/.stop-lag" ]; do
+    k -n observability exec "$(collector_pod)" -c filereader -- sh -c 'tail -n 1 /data/otlp-traces.jsonl' 2>/dev/null 8>&- \
+      | "$PY" -c 'import json,sys,time
+from provrca_bench.trackb.inject_stressng import newest_span_end
+e = newest_span_end(sys.stdin.read()); t = time.time()
+print(json.dumps({"t": t, "lag_s": round(t - e, 2) if e else None}))' >> "$RAW/collector-lag.jsonl" 2>/dev/null || true
+    sleep 15
+  done
 }
 
 _follow_all() {   # start one follower per (pod, container) not yet followed; repeat until stopped
@@ -54,25 +141,15 @@ run_capture() {
     || { echo "non-OB pods still in ob" >&2; exit 1; }
   [ -z "$(k get podchaos,stresschaos,networkchaos -A -o name 2>/dev/null || true)" ] \
     || { echo "chaos experiments still present" >&2; exit 1; }
-  for d in $(k -n ob get deploy -o name); do k -n ob rollout status "$d" --timeout=300s >/dev/null; done
-  # Node services leak memory under the OTel SDK (currencyservice and paymentservice were
-  # OOMKilled at their 128Mi limit; ~0.4-0.5 MiB/min at 12.8 req/s): restart any above
-  # MEM_GUARD_MIB before the window, so no OOM restart falls inside a capture (NOTES.md, inc. 5)
-  : > "$RAW/pre-window-restarts.txt"
-  for d in currencyservice paymentservice; do
-    mib=$(k -n ob top pod -l app=$d --containers 2>/dev/null | awk '$2=="server"{sub("Mi","",$4); print $4}' | head -1)
-    if [ -n "$mib" ] && [ "$mib" -gt "${MEM_GUARD_MIB:-64}" ]; then
-      log "pre-window restart of $d (server working set ${mib}Mi > ${MEM_GUARD_MIB:-64}Mi)"
-      k -n ob rollout restart deploy/$d >/dev/null
-      k -n ob rollout status deploy/$d --timeout=300s >/dev/null
-      echo "$d ${mib}Mi $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$RAW/pre-window-restarts.txt"
-    fi
-  done
+  need_no_stressng
+  fresh_start
   if declare -F stress_setup >/dev/null; then log "stress setup"; stress_setup; fi
   log "restarting the collector for a clean file"
   k -n observability rollout restart deploy/otel-collector >/dev/null
   k -n observability rollout status deploy/otel-collector --timeout=300s >/dev/null
   sleep 5
+  _prom_forward
+  _lag_poll & local LAGP=$!
   # a setup hook may fix the window in advance (PLANNED_START, unix s), e.g. when a pod needs the
   # inject epoch in its environment before the window opens
   if [ -n "${PLANNED_START:-}" ]; then
@@ -82,12 +159,26 @@ run_capture() {
     START=$(date +%s)
   fi
   END=$((START + PRE + POST)); INJECT=$((START + PRE))
+  # START gate (decision 1): every server container at restartCount 0, <= 30 socket fds in
+  # currencyservice and paymentservice, memory usage < 60 % of the limit
+  k -n ob get pods -o json > "$RAW/pods-gate.json"
+  if ! "$PY" -m provrca_bench.trackb.incident_checks gate --prom-url "$PROM_URL" --pods "$RAW/pods-gate.json" \
+       --time "$START" > "$RAW/start-gate.json"; then
+    touch "$RAW/.stop-lag"; kill "$LAGP" 2>/dev/null || true; _prom_stop
+    echo "START gate failed (decision 1): $(cat "$RAW/start-gate.json")" >&2; exit 1
+  fi
   python3 - "$RAW" "$START" "$END" "$INJECT" "$PRE" "$POST" "${STRESS_KIND:-}" "${WINDOW_NOTE:-clean baseline: no fault injected; inject_time is the capture midpoint}" > "$RAW/window.json" <<'PY'
-import json, sys
+import json, os, sys
 raw, start, end, inject, pre, post, stress, note = sys.argv[1:9]
-print(json.dumps({"pre_window_restarts": open(f"{raw}/pre-window-restarts.txt").read().split("\n")[:-1],
+fault = None
+if os.environ.get("FAULT_TYPE"):
+    fault = {"type": os.environ["FAULT_TYPE"], "target": os.environ.get("FAULT_TARGET"),
+             "duration_s": int(os.environ["FAULT_DURATION"]) if os.environ.get("FAULT_DURATION") else None}
+print(json.dumps({"fresh_start": json.load(open(f"{raw}/fresh-start.json")),
+                  "start_gate": json.load(open(f"{raw}/start-gate.json")),
                   "start": int(start), "end": int(end), "nominal_inject_time": int(inject),
-                  "pre_s": int(pre), "post_s": int(post), "fault": None, "stress": stress or None, "note": note}))
+                  "pre_s": int(pre), "post_s": int(post), "fault": fault, "stress": stress or None, "note": note,
+                  "rerun_of": os.environ.get("RERUN_OF") or None, "rerun_index": int(os.environ.get("RERUN_INDEX", "0"))}))
 PY
   k -n ob get pods -o json > "$RAW/pods-start.json"
   cp "$RAW/pods-start.json" "$RAW/pods-seen.json"
@@ -98,11 +189,12 @@ PY
   fi
   local INJ=""
   if declare -F stress_inject >/dev/null; then
-    ( sleep $((INJECT - $(date +%s))); stress_inject ) & INJ=$!
+    ( s=$((INJECT - ${INJECT_LEAD:-0} - $(date +%s))); [ "$s" -gt 0 ] && sleep "$s"; stress_inject ) & INJ=$!
   fi
   log "capturing $((PRE + POST)) s (until $(date -u -d @$END +%H:%M:%SZ))"
   sleep $((END - $(date +%s) + 10))
   [ -n "$INJ" ] && wait "$INJ"
+  touch "$RAW/.stop-lag"; wait "$LAGP" 2>/dev/null || true
   log "exporting the collector file and the log streams"
   collector_copy "$RAW/otlp-traces.jsonl"
   SINCE=$(date -u -d @"$START" +%Y-%m-%dT%H:%M:%SZ)
@@ -157,5 +249,6 @@ PY
   python3 -c "import json; d=json.load(open('$RAW/pods-end.json')); print(json.dumps({p['metadata']['name']: sum(c.get('restartCount',0) for c in p['status'].get('containerStatuses',[])) for p in d['items']}))" > "$RAW/restarts.json"
   ( cd "$RAW" && sha256sum otlp-traces.jsonl logs/*.log > SHA256SUMS )
   if declare -F stress_teardown >/dev/null; then log "stress teardown"; stress_teardown; fi
+  _prom_stop
   echo "$RAW"
 }

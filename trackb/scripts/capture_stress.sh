@@ -59,6 +59,10 @@ PY
   for t in virtualservice envoyfilter stresschaos networkchaos; do
     [ -z "$(k -n ob get "$t" -o name 2>/dev/null)" ] || { echo "leftover $t in ob" >&2; k -n ob get "$t"; }
   done
+  # decision 3 / build review 6: whenever fault artefacts exist, the fault process must have run
+  if has_fault_artefacts && ! faults_all_ran; then
+    echo "stress capture $RAW: a fault process did not run; do not export it" >&2; exit 1
+  fi
 }
 
 case "$KIND" in
@@ -71,8 +75,11 @@ proxy_timeout)
   stress_inject() {
     fill hog.yaml stress-hog currencyservice "$((POST + 30))s" > "$RAW/hog.yaml"
     fill vs-proxy-timeout.yaml x currencyservice > "$RAW/vs.yaml"
+    local issued; issued=$(date +%s.%N)
     apply_note "$RAW/hog.yaml" hog_applied
     apply_note "$RAW/vs.yaml" virtualservice_timeout_applied
+    # after the VirtualService, so its timing matches the recorded G2 captures (build review)
+    chaos_process_check stresschaos stress-hog "$issued" || echo "the CPU hog did not start (decision 3)" >&2
     until_end
     delete_note "$RAW/vs.yaml" virtualservice_timeout_deleted
     delete_note "$RAW/hog.yaml" hog_deleted
@@ -136,8 +143,11 @@ retries_pertry)
   stress_inject() {
     fill hog.yaml stress-hog $PC "$((POST + 30))s" > "$RAW/hog.yaml"
     fill vs-retries-pertry.yaml x $PC > "$RAW/vs.yaml"
+    local issued; issued=$(date +%s.%N)
     apply_note "$RAW/hog.yaml" hog_applied
     apply_note "$RAW/vs.yaml" virtualservice_retries_applied
+    # after the VirtualService, so its timing matches the recorded G2 captures (build review)
+    chaos_process_check stresschaos stress-hog "$issued" || echo "the CPU hog did not start (decision 3)" >&2
     until_end
     delete_note "$RAW/vs.yaml" virtualservice_retries_deleted
     delete_note "$RAW/hog.yaml" hog_deleted

@@ -20,7 +20,21 @@ Choices (NOTES.md, increment 3, has the reasons):
   node, here the k3d node), from job node-exporter only. RE2's values are rate() of every series,
   gauges included (node-memory-active-bytes has median ~3.6e3 on re2-ob-0001: a per-second change,
   not a byte count), and CPU is x100 (~395 on 4-CPU nodes: all modes summed). Reproduced as such.
-  Devices are summed per node; the network families leave out `lo`.
+  The network families sum devices per node and leave out `lo`; the node-disk families keep only
+  device="sda" (decisions log "Incident validity rules", decision 4: dm-0 and dm-1 repeat sda's IO).
+* block IO (decision 5, decisions log 2026-11-29 "Disk and socket faults"): every container's
+  fs/blkio series exist once per device, /dev/sda (8:0, the physical disk) and /dev/dm-0 (252:0,
+  the LVM root volume on sda3 that holds the k3d nodes' filesystems); cgroup io.stat charges each
+  byte to both, so a sum over devices double counts. All container-fs-* and blkio families keep
+  only device="/dev/sda": GKE's node disk in RE2-OB is /dev/sda (no device mapper), and sda's per-op
+  size is the closer one to RE2's (fs-*-total op counts). Byte rates are identical on either device.
+* blkio x100: in all 36 RE2-OB dev cases, for every service that did only writes (adservice, redis
+  in every case), <svc>_container-blkio-device-usage-total / <svc>_container-fs-writes-bytes-total is
+  exactly 100.000 in every row; in the 6 disk cases (reads ~ writes) it is 197-203 (median per case),
+  i.e. RE2's blkio = 100 x (read + write bytes/s on one device). RE2 scaled blkio by 100 (as it does
+  CPU); matched here (BLKIO_SCALE) so diskio and blkio are on RE2's scale. RE2's fs-reads columns
+  equal its fs-writes columns in every row (bytes and ops); Track B exports the true read/write
+  split (disclosed, decision 5).
 
   python trackb/prometheus/make_queries.py     # rewrites both JSON files next to this script
 """
@@ -35,6 +49,10 @@ POD_APPS = f'pod=~"({"|".join(APPS)})-.+"'
 POD_NET = f'pod=~"({"|".join(APPS + ["loadgenerator"])})-.+"'
 CADV = 'job="kubernetes-nodes-cadvisor",namespace="ob"'
 CTR = f'{CADV},{POD_APPS},container=~"server|redis"'          # app containers, not istio-proxy
+DISK_DEVICE = "/dev/sda"                                       # one device: see the docstring
+NODE_DISK_DEVICE = "sda"                                       # node-exporter names it without /dev/
+CTR_DISK = f'{CTR},device="{DISK_DEVICE}"'
+BLKIO_SCALE = " * 100"                                         # RE2-OB's blkio scale (docstring)
 NET = f'{CADV},{POD_NET},interface="eth0"'                     # pod-level network series
 IST = 'job="envoy-stats",namespace="ob",reporter="destination",destination_workload_namespace="ob"'
 W = "1m"
@@ -106,8 +124,9 @@ def metrics_queries():
     m["container-spec-memory-limit-bytes"] = cadv_gauge("container_spec_memory_limit_bytes")
     m["container-sockets"] = cadv_gauge("container_sockets")
     for name in ("reads_bytes_total", "reads_total", "writes_bytes_total", "writes_total"):
-        m["container-fs-" + name.replace("_", "-")] = cadv_rate(f"container_fs_{name}")
-    m["container-blkio-device-usage-total"] = cadv_rate("container_blkio_device_usage_total")
+        m["container-fs-" + name.replace("_", "-")] = cadv_rate(f"container_fs_{name}", sel=CTR_DISK)
+    m["container-blkio-device-usage-total"] = cadv_rate("container_blkio_device_usage_total", sel=CTR_DISK,
+                                                        scale=BLKIO_SCALE)
     for d in ("receive", "transmit"):
         for name in ("bytes_total", "errors_total", "packets_dropped_total", "packets_total"):
             m[f"container-network-{d}-" + name.replace("_", "-")] = cadv_rate(
@@ -120,6 +139,8 @@ def metrics_queries():
         m[f"istio-bytes-{q}"] = istio_quantile(q / 100, "istio_request_bytes_bucket")
     for fam, metric in NODE_FAMILIES.items():
         sel = NODE + (',device!="lo"' if metric.startswith("node_network") else "")
+        if metric.startswith("node_disk"):
+            sel += f',device="{NODE_DISK_DEVICE}"'      # sda only: dm-0 repeats its bytes (decision 4)
         scale = " * 100" if fam == "node-cpu-seconds-total" else ""
         m[fam] = {"query": f'sum by (svc) ({_svc(f"rate({metric}{{{sel}}}[{W}])", "node")}){scale}',
                   "label": "svc"}
@@ -127,9 +148,11 @@ def metrics_queries():
 
 
 def simple_queries(m):
-    """Each simple family is exactly one metrics family (as B.10 measured on RE2-OB)."""
+    """Each simple family is exactly one metrics family (as B.10 measured on RE2-OB). `mem` is
+    container-memory-usage-bytes (decision 5: RE2's <svc>_mem equals usage, page cache included,
+    in 35 of 36 dev cases; Track B used the working set before 29 Nov 2026)."""
     return {"cpu": m["container-cpu-usage-seconds-total"],
-            "mem": m["container-memory-working-set-bytes"],
+            "mem": m["container-memory-usage-bytes"],
             "diskio": m["container-blkio-device-usage-total"],
             "socket": m["container-sockets"],
             "workload": m["istio-request-total"],
@@ -138,7 +161,7 @@ def simple_queries(m):
             "latency-90": m["istio-latency-90"]}
 
 
-SIMPLE_SOURCE = {"cpu": "container-cpu-usage-seconds-total", "mem": "container-memory-working-set-bytes",
+SIMPLE_SOURCE = {"cpu": "container-cpu-usage-seconds-total", "mem": "container-memory-usage-bytes",
                  "diskio": "container-blkio-device-usage-total", "socket": "container-sockets",
                  "workload": "istio-request-total", "error": "istio-error-total",
                  "latency-50": "istio-latency-50", "latency-90": "istio-latency-90"}

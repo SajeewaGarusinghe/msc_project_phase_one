@@ -56,23 +56,23 @@
   "label": "svc"
  },
  "container-fs-reads-bytes-total": {
-  "query": "sum by (svc) (label_replace(label_replace(rate(container_fs_reads_bytes_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_fs_reads_bytes_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\",device=\"/dev/sda\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
   "label": "svc"
  },
  "container-fs-reads-total": {
-  "query": "sum by (svc) (label_replace(label_replace(rate(container_fs_reads_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_fs_reads_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\",device=\"/dev/sda\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
   "label": "svc"
  },
  "container-fs-writes-bytes-total": {
-  "query": "sum by (svc) (label_replace(label_replace(rate(container_fs_writes_bytes_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_fs_writes_bytes_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\",device=\"/dev/sda\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
   "label": "svc"
  },
  "container-fs-writes-total": {
-  "query": "sum by (svc) (label_replace(label_replace(rate(container_fs_writes_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_fs_writes_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\",device=\"/dev/sda\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
   "label": "svc"
  },
  "container-blkio-device-usage-total": {
-  "query": "sum by (svc) (label_replace(label_replace(rate(container_blkio_device_usage_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_blkio_device_usage_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\",device=\"/dev/sda\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\")) * 100",
   "label": "svc"
  },
  "container-network-receive-bytes-total": {
@@ -160,19 +160,19 @@
   "label": "svc"
  },
  "node-disk-reads-completed-total": {
-  "query": "sum by (svc) (label_replace(rate(node_disk_reads_completed_total{job=\"node-exporter\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "query": "sum by (svc) (label_replace(rate(node_disk_reads_completed_total{job=\"node-exporter\",device=\"sda\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
   "label": "svc"
  },
  "node-disk-writes-completed-total": {
-  "query": "sum by (svc) (label_replace(rate(node_disk_writes_completed_total{job=\"node-exporter\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "query": "sum by (svc) (label_replace(rate(node_disk_writes_completed_total{job=\"node-exporter\",device=\"sda\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
   "label": "svc"
  },
  "node-disk-read-bytes-total": {
-  "query": "sum by (svc) (label_replace(rate(node_disk_read_bytes_total{job=\"node-exporter\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "query": "sum by (svc) (label_replace(rate(node_disk_read_bytes_total{job=\"node-exporter\",device=\"sda\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
   "label": "svc"
  },
  "node-disk-written-bytes-total": {
-  "query": "sum by (svc) (label_replace(rate(node_disk_written_bytes_total{job=\"node-exporter\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
+  "query": "sum by (svc) (label_replace(rate(node_disk_written_bytes_total{job=\"node-exporter\",device=\"sda\"}[1m]), \"svc\", \"$1\", \"node\", \"(.+)\"))",
   "label": "svc"
  },
  "node-network-receive-packets-total": {

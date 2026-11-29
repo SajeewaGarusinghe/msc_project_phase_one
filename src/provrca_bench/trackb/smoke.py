@@ -4,7 +4,7 @@ For one fault on one target, compare the target's metric columns (the same PromQ
 ``queries-metrics.json``) between the pre window and the post window:
 
 * cpu / mem / disk / socket (StressChaos inside the target's ``server`` container): the target's
-  own cAdvisor family moves (cpu usage, memory working set, fs writes / blkio, sockets), so the
+  own cAdvisor family moves (cpu usage, memory usage, fs writes / blkio, sockets), so the
   load is attributed to the target container's cgroup; the same family of the pod's
   ``istio-proxy`` is reported beside it as a control;
 * delay (NetworkChaos): the target's ``latency-90`` (Istio, reporter=destination) moves;
@@ -15,7 +15,7 @@ Pre = [start+60, inject), post = [inject+60, end): the first minute of each is s
 every counter column is a 1-min rate().
 
   python -m provrca_bench.trackb.smoke --fault F --target SVC --prom-url URL --start S
-         --inject I --end E [--k18 k18.json]   -> JSON, "result": pass|fail
+         --inject I --end E [--k18 k18.json] --fault-check fault-check.json   -> JSON, "result": pass|fail
 """
 from __future__ import annotations
 
@@ -32,14 +32,14 @@ QUERIES = json.loads((REPO / "trackb" / "prometheus" / "queries-metrics.json").r
 # fault -> (families that must move up, the threshold ratio post/pre)
 EXPECT = {
     "cpu": (["container-cpu-usage-seconds-total"], 2.0),
-    "mem": (["container-memory-working-set-bytes"], 1.3),
+    "mem": (["container-memory-usage-bytes"], 1.3),     # decision 6 primary metric
     "disk": (["container-fs-writes-bytes-total", "container-blkio-device-usage-total",
               "container-fs-writes-total"], 2.0),
     "socket": (["container-sockets"], 2.0),
     "delay": (["istio-latency-90"], 1.5),
     "loss": ([], None),
 }
-CONTEXT = ["container-cpu-usage-seconds-total", "container-memory-working-set-bytes",
+CONTEXT = ["container-cpu-usage-seconds-total", "container-memory-usage-bytes",
            "container-sockets", "container-fs-writes-bytes-total", "istio-latency-90",
            "istio-latency-50", "istio-request-total", "istio-error-total"]
 
@@ -76,7 +76,7 @@ def proxy_control(url, fam, target, start, inject, end) -> dict | None:
     return {"pre_mean": mean(pre) if pre else None, "post_mean": mean(post) if post else None}
 
 
-def check(fault, target, url, start, inject, end, k18_path=None) -> dict:
+def check(fault, target, url, start, inject, end, k18_path=None, fault_check_path=None) -> dict:
     fams, thr = EXPECT[fault]
     res = {"fault": fault, "target": target, "window": {"start": start, "inject": inject, "end": end},
            "moved": {}, "context": {}, "istio_proxy_control": {}}
@@ -96,6 +96,10 @@ def check(fault, target, url, start, inject, end, k18_path=None) -> dict:
         k = json.loads(Path(k18_path).read_text()) if k18_path else {"result": "fail", "error": "no k18 file"}
         res["k18"] = k
         ok.append(k.get("result") == "pass")
+    # decision 3 (decisions log 2026-11-29): the fault process must have run (trackb.fault_check)
+    fc = json.loads(Path(fault_check_path).read_text()) if fault_check_path else {"result": "fail", "problems": ["no fault check"]}
+    res["fault_check"] = fc
+    ok.append(fc.get("result") == "pass")
     res["result"] = "pass" if ok and all(ok) else "fail"
     return res
 
@@ -109,8 +113,9 @@ def main(argv=None):
     ap.add_argument("--inject", type=int, required=True)
     ap.add_argument("--end", type=int, required=True)
     ap.add_argument("--k18")
+    ap.add_argument("--fault-check", help="trackb.fault_check output (required to pass)")
     a = ap.parse_args(argv)
-    r = check(a.fault, a.target, a.prom_url, a.start, a.inject, a.end, a.k18)
+    r = check(a.fault, a.target, a.prom_url, a.start, a.inject, a.end, a.k18, a.fault_check)
     print(json.dumps(r, indent=1, default=str))
     raise SystemExit(0 if r["result"] == "pass" else 1)
 

@@ -55,6 +55,11 @@ spec:
             - {name: ENABLE_TRACING, value: "1"}
             - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
             - {name: OTEL_SERVICE_NAME, value: "checkoutservice"}
+          # decision 4 (decisions log 2026-11-29, "Disk and socket faults"): limits = RE2-OB's
+          # majority over the 36 dev cases (provrca_bench.trackb.re2_limits; re2-dev-limits.csv);
+          # RE2 256Mi in 31 of 36 (128Mi in 5); cpu 200m in 36 = upstream. Requests stay upstream's.
+          resources:
+            limits: {cpu: 200m, memory: 256Mi}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -73,6 +78,12 @@ spec:
             - {name: ENABLE_TRACING, value: "1"}
             - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
             - {name: OTEL_SERVICE_NAME, value: "currencyservice"}
+          # decision 4 (decisions log 2026-11-29, "Disk and socket faults"): limits = RE2-OB's
+          # majority over the 36 dev cases (provrca_bench.trackb.re2_limits; re2-dev-limits.csv);
+          # RE2 256Mi in 31 of 36 (128Mi in 5); cpu 500m in 28 of 36 (200m in 5, 400m in 3).
+          # Requests stay upstream's.
+          resources:
+            limits: {cpu: 500m, memory: 256Mi}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -91,6 +102,11 @@ spec:
             - {name: ENABLE_TRACING, value: "1"}
             - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
             - {name: OTEL_SERVICE_NAME, value: "emailservice"}
+          # decision 4 (decisions log 2026-11-29, "Disk and socket faults"): limits = RE2-OB's
+          # majority over the 36 dev cases (provrca_bench.trackb.re2_limits; re2-dev-limits.csv);
+          # RE2 256Mi in 31 of 36 (128Mi in 5); cpu 200m in 36 = upstream. Requests stay upstream's.
+          resources:
+            limits: {cpu: 200m, memory: 256Mi}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -112,8 +128,10 @@ spec:
           # increment 5: at RE2-OB's load (USERS=48) paymentservice was OOM-killed at upstream's
           # 128Mi limit during the clean-baseline capture; raised to 256Mi (a harness fix, not a
           # fault; NOTES.md). The request stays at upstream's 64Mi.
+          # RE2-OB dev (decision 4): 128Mi in 36 of 36, cpu 200m in 36 (= upstream). Kept at 256Mi,
+          # disclosed; its memory-fault comparability is decided as already pre-registered.
           resources:
-            limits: {memory: 256Mi}
+            limits: {cpu: 200m, memory: 256Mi}
 ---
 apiVersion: apps/v1
 kind: Deployment

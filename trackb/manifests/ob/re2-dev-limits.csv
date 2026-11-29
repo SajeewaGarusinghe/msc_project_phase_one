@@ -1,0 +1,12 @@
+service,n_cases,cpu_majority,cpu_majority_n,cpu_tie,cpu_counts,mem_majority,mem_majority_n,mem_tie,mem_counts
+adservice,36,300m,36,False,300m:36,300Mi,36,False,300Mi:36
+cartservice,36,300m,36,False,300m:36,128Mi,36,False,128Mi:36
+checkoutservice,36,200m,36,False,200m:36,256Mi,31,False,256Mi:31; 128Mi:5
+currencyservice,36,500m,28,False,500m:28; 200m:5; 400m:3,256Mi,31,False,256Mi:31; 128Mi:5
+emailservice,36,200m,36,False,200m:36,256Mi,31,False,256Mi:31; 128Mi:5
+frontend,36,200m,36,False,200m:36,128Mi,36,False,128Mi:36
+paymentservice,36,200m,36,False,200m:36,128Mi,36,False,128Mi:36
+productcatalogservice,36,200m,36,False,200m:36,128Mi,36,False,128Mi:36
+recommendationservice,36,200m,36,False,200m:36,450Mi,36,False,450Mi:36
+redis,36,125m,36,False,125m:36,256Mi,36,False,256Mi:36
+shippingservice,36,200m,36,False,200m:36,128Mi,36,False,128Mi:36

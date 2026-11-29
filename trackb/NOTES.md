@@ -247,6 +247,91 @@ which is in the test image, not the repo venv). Copies under
   disclosed reason. socket, delay and loss (with the K18 round trip) to be re-run.
 - The increment-5 agent was stopped by a usage limit mid-run; the coordinator resumed by hand.
 
+## Fault parity fixes (29 Nov; decisions log "Disk and socket faults", decisions 2-5)
+
+- **The disk smoke "fail" above was a missing fault, not a missing metric:** Chaos Mesh 2.8.8 drops
+  StressChaos `stressngStressors` (also for `--cpu 1 --cpu-load 100`: startTime 1970, no uid, CPU
+  flat). disk and socket now run through `scripts/inject_stressng.sh`
+  (`provrca_bench.trackb.inject_stressng`): chaos-daemon's stress-ng 0.15.06 (sha256 4ffecd7d...),
+  nsexec into the target's pid+net namespaces, joined to the target container cgroup; fail-closed
+  start check, 15 s liveness (pod uid / container id / restart count), `--timeout` = duration + 5 s
+  dead-man switch, kill by recorded PIDs from a `finally` (normal end, error, INT/TERM/HUP),
+  verified cleanup; `inject_time` = first worker's kernel start time (exec issue time logged too);
+  during disk faults the cAdvisor scrape health of the node and collector lag samples.
+  cpu and mem keep StressChaos (`stressors`, which reaches the daemon).
+- **Decision 3:** `trackb.fault_check` fails a StressChaos whose instance has a 1970 start time or
+  no uid (memory: memoryStartTime / memoryUid), a NetworkChaos not AllInjected, an injector run
+  that is not valid. smoke_chaos.sh writes `fault-check.json` and smoke.py fails without a pass;
+  capture_stress.sh checks the CPU hog (`chaos_process_check`) and refuses to finish a capture
+  whose fault process did not run; export_case.sh refuses an invalid injector run and takes
+  `inject_time` from it. Re-checked on the recorded inc5 smokes: cpu, mem pass; disk, socket fail
+  (1970, no uid), as found.
+- **Limits (decision 4):** `re2-dev-limits.csv` (from `python -m provrca_bench.trackb.re2_limits
+  cases/clean`, the 36 RE2-OB dev cases). The overlay now sets checkoutservice and emailservice
+  256Mi, currencyservice 256Mi / 500m; all other services already matched; paymentservice stays
+  256Mi (RE2 128Mi, disclosed). Not yet applied to the cluster.
+- **Metric definitions (decision 5):** simple `mem` = container-memory-usage-bytes; every
+  container-fs-* and blkio family keeps only `device="/dev/sda"` (sda and the LVM root dm-0 carry
+  the same bytes, so the old queries were exactly x2: measured in the 60 s injector disk test,
+  fs-writes 1.225e8 old vs 6.13e7 new); blkio is x100 to match RE2 (in all 36 dev cases blkio /
+  fs-writes-bytes is exactly 100.000 in every row for write-only containers, 197-203 in the disk
+  cases where reads ~ writes: RE2 blkio = 100 x (read + write) on one device). Already exported
+  cases are not rewritten: their `diskio`/blkio/fs columns are x2 and unscaled (only `redis_diskio`
+  has values; no verdict uses it) and their simple `mem` is the working set.
+- **Injector tests (29 Nov, under the lock; out/ on the worker):** `inject-test-20261129T173107Z-disk-checkoutservice`
+  (60 s, valid; io bytes ~1.2e8 B/s per device; 0 missed scrapes; collector lag 0.2-4.7 s),
+  `inject-test-20261129T173311Z-socket-currencyservice` (invalid: OOMKill, see below),
+  `inject-test-20261129T173406Z-socket-currencyservice` (60 s, valid; fds 10 -> 17-24),
+  `...173517Z-disk-checkoutservice-sigterm` (TERM at 20 s: killed, cleanup verified, exit 1),
+  `...173612Z-disk-checkoutservice-startfail` (start timeout 0.01 s: fail closed, killed in 0.3 s).
+  Smokes with the new wiring (PRE = POST = 90 s): `smoke-chaos-20261129T173624Z-socket-checkoutservice`
+  fault process pass, sockets 9 -> 14 (x1.56 < 2: smoke metric fail; the dose is decision 6's),
+  `smoke-chaos-20261129T174025Z-cpu-checkoutservice` fault process pass (uid), CPU x70, pass.
+- **Found while testing:** currencyservice and paymentservice hold ~2000 socket fds after hours
+  of uptime (fresh container: 10; RE2 dev pre-fault 3-4), with memory near the 128Mi limit; a
+  `--sock 2` test on a 3-hour-old currencyservice ended in an OOMKill 15 s in (the injector marked
+  the run invalid on the container id change).
+
+## Incident validity rules (29 Nov; decisions log "Incident validity rules for Track B", after the build review)
+
+- **Injector hardening (build review 1-5):** the first signal ignores further ones before
+  raising; `kubectl exec` runs in its own session; every verification iteration kills by recorded
+  PID and by the run's unique temp path (`/tmp/trackb-inject-<ns>-...`, matched in the command
+  line of stress-ng / sh / nsexec); the temp dir is removed before verifying; new non-stress-ng
+  PIDs in the cgroup are listed, not failed; an unverified cleanup holds the lock until the
+  dead-man time + 10 s, kills by key and re-scans (exit 2). The start signature is the workers'
+  own (disk: /proc read+write bytes >= 1 MiB; socket: socket fds >= N; cpu: ticks > 0); liveness
+  needs the workers' CPU ticks to advance between polls. stress-ng's sha256 is pinned.
+- **Lock (review 7):** `cluster_lock` opens the lock afresh (a holder's descendant is refused);
+  `cluster_lock nested` (inject_stressng.sh only) needs TRACKB_LOCK_HOLDER=pid:inode with the
+  holder's fd 8, our fd 8 and the lock file on that inode. `need_no_stressng` makes captures and
+  smokes refuse while any stress-ng runs on any node.
+- **inject_time (decision 3):** the fault process start for every type (fault_check `started`:
+  StressChaos startTime / memoryStartTime, NetworkChaos Apply-succeeded, injector first worker),
+  issue time beside it; the injector preflights before nominal and execs at `--start-at`;
+  export_case.sh refuses inject - nominal > 5 s and writes CASE/inject_times.json.
+- **Fresh start and START gate (decision 1):** run_capture restarts the 11 OB deployments, waits
+  >= 300 s under load, restarts the collector, then gates START (restartCount 0, <= 30 socket fds
+  in currencyservice/paymentservice, memory < 60 % of limit; window.json `fresh_start`,
+  `start_gate`). MEM_GUARD_MIB is gone. Checked read-only at 18:01: the gate would fail now
+  (currencyservice restartCount 1 and 343 fds, paymentservice 2379 fds).
+- **Validity (decision 2, amended below) and devices (decision 4):** `trackb.incident_checks`;
+  export_case.sh refuses an invalid incident (exit 3; re-run with RERUN_OF / RERUN_INDEX in window.json)
+  and a failed device check (CASE/device_check.json); lsblk and /proc/partitions go into
+  cluster_info.json; node-disk families keep only device="sda".
+- **Decision 2, amended the same day** (cAdvisor's raw sample timestamps jitter: 37-47 of 48
+  samples per 720 s window, <= 45 in 43 of 51 container-windows, max gap > 30 s in 21 of 51, while
+  metrics.csv stays intact): an incident is invalid if (i) any ob service's
+  `container-cpu-usage-seconds-total` or `container-memory-usage-bytes` column of the exported
+  metrics.csv is > 1 % NaN or has a NaN run > 30 s in the pre or fault window
+  (`incident_checks.metrics_csv_verdict`; a missing column counts as all NaN; run length = NaN rows
+  x the median step); (ii) `up` of the node's cAdvisor or node-exporter job < 1; (iii) collector
+  lag > 60 s at two consecutive polls. Raw sample counts and gaps are kept as descriptive fields
+  only. export_case.sh runs (i)-(iii) right after writing metrics.csv (invalid: the case dir is
+  removed, exit 3, validity.json stays in RAW); the injector's in-run check uses (ii) and (iii).
+  On the recorded cases (pre = [start, inject), fault = [inject, end]): clean_baseline/2,
+  stress_proxy_timeout/1 and stress_restart/1 pass, worst column 0.42 % NaN, longest run 3 s.
+
 ## Image digests (post-build security review, fix 8; 29 Nov)
 
 - `digests.lock` records image -> tag -> digest for every image the cluster runs, plus the k3d node

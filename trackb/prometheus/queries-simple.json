@@ -4,11 +4,11 @@
   "label": "svc"
  },
  "mem": {
-  "query": "sum by (svc) (label_replace(label_replace(container_memory_working_set_bytes{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "query": "sum by (svc) (label_replace(label_replace(container_memory_usage_bytes{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}, \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
   "label": "svc"
  },
  "diskio": {
-  "query": "sum by (svc) (label_replace(label_replace(rate(container_blkio_device_usage_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\"))",
+  "query": "sum by (svc) (label_replace(label_replace(rate(container_blkio_device_usage_total{job=\"kubernetes-nodes-cadvisor\",namespace=\"ob\",pod=~\"(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|redis-cart)-.+\",container=~\"server|redis\",device=\"/dev/sda\"}[1m]), \"svc\", \"$1\", \"pod\", \"(.+)-[a-z0-9]+-[a-z0-9]+\"), \"svc\", \"redis\", \"svc\", \"redis-cart\")) * 100",
   "label": "svc"
  },
  "socket": {

@@ -36,8 +36,38 @@ need_netchaos() {   # Chaos Mesh NetworkChaos recovers through legacy iptables; 
   done
 }
 cluster_lock() {   # one cluster-changing run at a time (29 Nov: two pipelines collided on one chaos object)
-  mkdir -p "$OUT"; exec 8>"$OUT/.cluster.lock"
-  flock -n 8 || { echo "cluster busy: another capture or smoke check holds $OUT/.cluster.lock" >&2; exit 75; }
+  # `cluster_lock` opens the lock file afresh, so any other process (a descendant of a holder
+  # included) is refused. `cluster_lock nested` (inject_stressng.sh only, build review 7) reuses the
+  # caller's lock, and only when proven: TRACKB_LOCK_HOLDER=pid:inode names a live holder whose fd 8
+  # is that inode, our inherited fd 8 is the same inode, and the lock file still has that inode.
+  mkdir -p "$OUT"
+  local lf="$OUT/.cluster.lock"
+  if [ "${1:-}" = nested ]; then
+    lock_nesting_ok || { echo "nested cluster_lock refused: no proven lock holder (TRACKB_LOCK_HOLDER=${TRACKB_LOCK_HOLDER:-unset})" >&2; exit 75; }
+    flock -n 8 || { echo "nested cluster_lock: fd 8 does not hold the lock" >&2; exit 75; }
+    return 0
+  fi
+  exec 8>"$lf"
+  flock -n 8 || { echo "cluster busy: another capture or smoke check holds $lf" >&2; exit 75; }
+  TRACKB_LOCK_HOLDER="$$:$(stat -L -c %i "/proc/$$/fd/8")"; export TRACKB_LOCK_HOLDER
+}
+lock_nesting_ok() {   # the predicate of `cluster_lock nested` (tested in tests/test_p5_trackb_faultparity.py)
+  local h=${TRACKB_LOCK_HOLDER:-} pid ino
+  [[ "$h" =~ ^([0-9]+):([0-9]+)$ ]] || return 1
+  pid=${BASH_REMATCH[1]}; ino=${BASH_REMATCH[2]}
+  [ "$pid" != "$$" ] && kill -0 "$pid" 2>/dev/null || return 1
+  [ "$(stat -L -c %i "/proc/$pid/fd/8" 2>/dev/null)" = "$ino" ] || return 1
+  [ "$(stat -L -c %i "/proc/$$/fd/8" 2>/dev/null)" = "$ino" ] || return 1
+  [ "$(stat -c %i "$OUT/.cluster.lock" 2>/dev/null)" = "$ino" ] || return 1
+}
+# need_no_stressng: refuse while any stress-ng runs on any k3d node (decisions log "Incident
+# validity rules", decision 5): a leftover from an unverified injector cleanup would load the cluster
+need_no_stressng() {
+  local n left=""
+  for n in $(k get nodes -o jsonpath='{.items[*].metadata.name}'); do
+    left+=$(docker exec "$n" sh -c 'for d in /proc/[0-9]*; do c=$(cat $d/comm 2>/dev/null) || continue; case "$c" in stress-ng*) echo " '"$n"':${d#/proc/}:$c";; esac; done')
+  done
+  [ -z "$left" ] || { echo "stress-ng running on the cluster:$left; refusing" >&2; exit 78; }
 }
 need_cluster() {
   k3d cluster list -o json | python3 -c "import json,sys; sys.exit(0 if any(c['name']=='$CLUSTER' for c in json.load(sys.stdin)) else 1)" \

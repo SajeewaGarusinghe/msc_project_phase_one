@@ -1,0 +1,304 @@
+"""Incident validity rules for Track B (decisions log 2026-11-29, "Incident validity rules for
+Track B, pre-registered before any incident"): pure predicates plus the Prometheus / cluster
+probes that feed them. Subcommands (each prints JSON, exit 1 on a failed check):
+
+  gate      decision 1: the START gate (restartCount 0, <= 30 socket fds in currencyservice and
+            paymentservice, memory usage < 60 % of the limit for every server container)
+  validity  decision 2 (as amended 29 Nov): the exported metrics.csv CPU and memory columns of
+            every ob service (<= 1 % NaN, no NaN run > 30 s), `up` of the node's cAdvisor and
+            node-exporter jobs, collector lag; raw cAdvisor sample counts and gaps are descriptive
+  devices   decision 4: the block-device check over a window (+ the node's view of 8:0)
+  inject    decision 3: inject_time = the fault process start; invalid if > 5 s after nominal
+
+Thresholds are the pre-registered values; they are module constants, never tuned per run.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+# decision 1
+GATE_MAX_SOCKETS = 30
+GATE_SOCKET_SERVICES = ("currencyservice", "paymentservice")
+GATE_MAX_MEM_FRAC = 0.60
+# decision 2
+MAX_NAN_FRAC = 0.01          # decision 2 as amended: metrics.csv columns, per window
+MAX_NAN_RUN_S = 30.0
+MAX_LAG_S = 60.0
+OB_SERVICES = ("adservice", "cartservice", "checkoutservice", "currencyservice", "emailservice", "frontend",
+               "paymentservice", "productcatalogservice", "recommendationservice", "shippingservice", "redis")
+VALIDITY_FAMILIES = ("container-cpu-usage-seconds-total", "container-memory-usage-bytes")
+SCRAPE_INTERVAL_S = 15.0
+# decision 3
+MAX_INJECT_DELAY_S = 5.0
+# decision 4
+DISK_DEV, DM_DEV = "/dev/sda", "/dev/dm-0"
+DEV_TOL = 0.05
+
+CADV = 'job="kubernetes-nodes-cadvisor"'
+
+
+# ---- pure predicates ----------------------------------------------------------------------------
+
+def gate_verdict(restarts: dict[str, int], sockets: dict[str, float], mem_usage: dict[str, float],
+                 mem_limit: dict[str, float]) -> dict:
+    """decision 1. restarts: {pod/container: restartCount} for every server container;
+    sockets / mem_*: {svc: value} from cAdvisor at START."""
+    reasons = [f"{k} restartCount {v}" for k, v in sorted(restarts.items()) if v != 0]
+    for s in GATE_SOCKET_SERVICES:
+        v = sockets.get(s)
+        if v is None or v > GATE_MAX_SOCKETS:
+            reasons.append(f"{s} socket fds {v} > {GATE_MAX_SOCKETS}")
+    frac = {}
+    for s, u in sorted(mem_usage.items()):
+        lim = mem_limit.get(s)
+        if not lim:
+            reasons.append(f"{s} has no memory limit series")
+            continue
+        frac[s] = u / lim
+        if frac[s] >= GATE_MAX_MEM_FRAC:
+            reasons.append(f"{s} memory {u / 2**20:.1f}Mi = {frac[s]:.0%} of limit >= {GATE_MAX_MEM_FRAC:.0%}")
+    return {"passed": not reasons, "reasons": reasons, "restarts": restarts, "sockets": sockets,
+            "mem_frac_of_limit": {k: round(v, 4) for k, v in frac.items()}}
+
+
+def window_samples(times: list[float], t0: float, t1: float, interval: float = SCRAPE_INTERVAL_S) -> dict:
+    ts = sorted(t for t in times if t0 <= t < t1)
+    expected = (t1 - t0) / interval
+    gaps = [b - a for a, b in zip(ts, ts[1:])]
+    return {"n": len(ts), "expected": expected,
+            "missing_frac": max(0.0, expected - len(ts)) / expected if expected > 0 else 0.0,
+            "max_gap_s": max(gaps) if gaps else None}
+
+
+def lag_violations(lags: list[dict], t0: float, t1: float) -> list[tuple[float, float]]:
+    """pairs of consecutive polls in [t0, t1) both over MAX_LAG_S"""
+    xs = sorted((x for x in lags if t0 <= x["t"] < t1 and x.get("lag_s") is not None), key=lambda x: x["t"])
+    return [(a["t"], b["t"]) for a, b in zip(xs, xs[1:]) if a["lag_s"] > MAX_LAG_S and b["lag_s"] > MAX_LAG_S]
+
+
+def nan_stats(values, times) -> dict:
+    """NaN fraction and the longest NaN run (seconds, as rows x the median step) of one column"""
+    import math
+    vals = [v is None or (isinstance(v, float) and math.isnan(v)) for v in values]
+    ts = list(times)
+    n = len(vals)
+    if n == 0:
+        return {"rows": 0, "nan_frac": 1.0, "longest_nan_run_s": float("inf")}
+    steps = sorted(b - a for a, b in zip(ts, ts[1:]))
+    step = steps[len(steps) // 2] if steps else 1.0
+    run = best = 0
+    for x in vals:
+        run = run + 1 if x else 0
+        best = max(best, run)
+    return {"rows": n, "nan_frac": sum(vals) / n, "longest_nan_run_s": best * step}
+
+
+def metrics_csv_verdict(df, windows: dict[str, tuple[float, float]], services=OB_SERVICES,
+                        families=VALIDITY_FAMILIES) -> dict:
+    """decision 2 (i): invalid if any ob service's CPU or memory column has > 1 % NaN rows or a NaN
+    run > 30 s in a window; a missing column counts as all NaN"""
+    reasons, per = [], {}
+    for name, (t0, t1) in windows.items():
+        w = df[(df["time"] >= t0) & (df["time"] < t1)]
+        per[name] = {}
+        for svc in services:
+            for fam in families:
+                col = f"{svc}_{fam}"
+                st = nan_stats(w[col].tolist() if col in w else [None] * len(w), w["time"].tolist())
+                if col not in w:
+                    st["missing_column"] = True
+                per[name][col] = st
+                if st["nan_frac"] > MAX_NAN_FRAC:
+                    reasons.append(f"{name}: {col} {st['nan_frac']:.2%} NaN > {MAX_NAN_FRAC:.0%}")
+                if st["longest_nan_run_s"] > MAX_NAN_RUN_S:
+                    reasons.append(f"{name}: {col} NaN run {st['longest_nan_run_s']:.0f}s > {MAX_NAN_RUN_S:.0f}s")
+    return {"valid": not reasons, "reasons": reasons, "columns": per}
+
+
+def validity_verdict(windows: dict[str, tuple[float, float]], cpu_times: list[float],
+                     up_min: dict[str, dict[str, float | None]], lags: list[dict], metrics_df=None) -> dict:
+    """decision 2 as amended, per window ("pre", "fault"): invalid if (i) [when metrics_df is given:
+    the exported metrics.csv] an ob service's CPU or memory column is > 1 % NaN or has a NaN run
+    > 30 s; (ii) `up` of the node's cAdvisor or node-exporter job < 1; (iii) collector lag > 60 s at
+    two consecutive polls. Raw cAdvisor sample counts and gaps are descriptive only."""
+    reasons, per = [], {}
+    for name, (t0, t1) in windows.items():
+        w = {"raw_cadvisor_samples": window_samples(cpu_times, t0, t1)}      # descriptive, never failing
+        w["up_min"] = up_min.get(name, {})
+        w["lag_violations"] = lag_violations(lags, t0, t1)
+        w["lag_polls"] = sum(1 for x in lags if t0 <= x["t"] < t1)
+        per[name] = w
+        for job, v in w["up_min"].items():
+            if v is None or v < 1:
+                reasons.append(f"{name}: up of {job} min {v}")
+        if w["lag_violations"]:
+            reasons.append(f"{name}: collector lag > {MAX_LAG_S:.0f}s at two consecutive polls")
+    mc = None
+    if metrics_df is not None:
+        mc = metrics_csv_verdict(metrics_df, windows)
+        reasons += mc["reasons"]
+    return {"valid": not reasons, "reasons": reasons, "windows": per, "metrics_csv": mc,
+            "metrics_csv_checked": metrics_df is not None,
+            "thresholds": {"max_nan_frac": MAX_NAN_FRAC, "max_nan_run_s": MAX_NAN_RUN_S,
+                           "max_lag_s": MAX_LAG_S, "scrape_interval_s": SCRAPE_INTERVAL_S}}
+
+
+def inject_verdict(nominal: float, issued: float | None, started: float | None, definition: str) -> dict:
+    """decision 3: inject_time = the fault process start; invalid if it is > 5 s after nominal"""
+    reasons = []
+    if started is None:
+        reasons.append("no fault-process start time")
+    elif started - nominal > MAX_INJECT_DELAY_S:
+        reasons.append(f"inject_time - nominal = {started - nominal:.2f}s > {MAX_INJECT_DELAY_S:.0f}s")
+    return {"valid": not reasons, "reasons": reasons, "nominal": nominal, "issued": issued,
+            "inject_time": started, "inject_time_int": int(started) if started is not None else None,
+            "definition": definition}
+
+
+def _close(a: float, b: float, tol: float = DEV_TOL) -> bool:
+    if a == 0 and b == 0:
+        return True
+    return abs(a - b) <= tol * max(abs(a), abs(b))
+
+
+def device_verdict(dev_increase: dict[str, float], sda_series_present: bool, blkio_sda: float,
+                   fs_rw_sda: float, node_8_0: str | None, target_dev: dict[str, float] | None = None) -> dict:
+    """decision 4. dev_increase: {device: bytes of `ob` container IO in the window (blkio)};
+    blkio_sda / fs_rw_sda: unscaled blkio vs fs reads + writes on sda over the window;
+    node_8_0: readlink of /sys/dev/block/8:0 on a k3d node; target_dev: for a disk fault, the
+    target's {device: bytes} over the fault window."""
+    reasons = []
+    if not sda_series_present:
+        reasons.append(f"{DISK_DEV} (8:0) absent from the ob cAdvisor series over the window")
+    other = {d: v for d, v in dev_increase.items() if d not in (DISK_DEV, DM_DEV) and v > 0}
+    if other:
+        reasons.append(f"ob container IO on other devices: {other}")
+    if not _close(blkio_sda, fs_rw_sda):
+        reasons.append(f"blkio {blkio_sda:.4g} vs fs reads+writes {fs_rw_sda:.4g} on {DISK_DEV} differ > {DEV_TOL:.0%}")
+    if node_8_0 is not None and not node_8_0.rstrip().endswith("/sda"):
+        reasons.append(f"/sys/dev/block/8:0 is {node_8_0!r}, not sda")
+    if target_dev is not None:
+        a, b = target_dev.get(DISK_DEV, 0.0), target_dev.get(DM_DEV, 0.0)
+        if a <= 0:
+            reasons.append("disk fault: no target IO on /dev/sda in the fault window")
+        elif not _close(a, b):
+            reasons.append(f"disk fault: target sda {a:.4g} vs dm-0 {b:.4g} differ > {DEV_TOL:.0%}")
+    return {"passed": not reasons, "reasons": reasons, "dev_increase": dev_increase,
+            "blkio_sda": blkio_sda, "fs_rw_sda": fs_rw_sda, "node_8_0": node_8_0, "target_dev": target_dev}
+
+
+# ---- probes ------------------------------------------------------------------------------------------
+
+def _prom(url, expr, t):
+    import requests
+    r = requests.get(url.rstrip("/") + "/api/v1/query", params={"query": expr, "time": t}, timeout=60)
+    r.raise_for_status()
+    return r.json()["data"]["result"]
+
+
+def _scalar(url, expr, t):
+    res = _prom(url, expr, t)
+    return float(res[0]["value"][1]) if res else None
+
+
+def _by(url, expr, t, label):
+    return {x["metric"].get(label, ""): float(x["value"][1]) for x in _prom(url, expr, t)}
+
+
+def probe_gate(url, pods_json: dict, t) -> dict:
+    restarts = {}
+    for p in pods_json["items"]:
+        if p["metadata"]["name"].startswith("loadgenerator"):
+            continue
+        for c in p["status"].get("containerStatuses", []):
+            if c["name"] in ("server", "redis"):
+                restarts[f"{p['metadata']['name']}/{c['name']}"] = c.get("restartCount", 0)
+    sel = f'{CADV},namespace="ob",container=~"server|redis"'
+    lr = 'label_replace({e}, "svc", "$1", "pod", "(.+)-[a-z0-9]+-[a-z0-9]+")'
+    sockets = _by(url, f"sum by (svc) ({lr.format(e=f'container_sockets{{{sel}}}')})", t, "svc")
+    usage = _by(url, f"sum by (svc) ({lr.format(e=f'container_memory_usage_bytes{{{sel}}}')})", t, "svc")
+    limit = _by(url, f"sum by (svc) ({lr.format(e=f'container_spec_memory_limit_bytes{{{sel}}}')})", t, "svc")
+    usage = {k: v for k, v in usage.items() if not k.startswith("loadgenerator")}
+    return {**gate_verdict(restarts, sockets, usage, limit), "t": t}
+
+
+def probe_validity(url, node: str, pod: str, windows: dict[str, tuple[float, float]], lags: list[dict],
+                   container="server", metrics_df=None) -> dict:
+    t_end = max(t1 for _, t1 in windows.values())
+    t_beg = min(t0 for t0, _ in windows.values())
+    span = int(t_end - t_beg) + 1
+    res = _prom(url, f'container_cpu_usage_seconds_total{{{CADV},namespace="ob",pod="{pod}",container="{container}"}}[{span}s]', t_end)
+    times = [float(v[0]) for v in res[0]["values"]] if res else []
+    up = {}
+    for name, (t0, t1) in windows.items():
+        w = max(int(t1 - t0), 1)
+        up[name] = {"cadvisor": _scalar(url, f'min_over_time(up{{{CADV},instance="{node}"}}[{w}s])', t1),
+                    "node-exporter": _scalar(url, f'min_over_time(up{{job="node-exporter",node="{node}"}}[{w}s])', t1)}
+    return {**validity_verdict(windows, times, up, lags, metrics_df), "node": node, "pod": pod}
+
+
+def node_8_0(node: str) -> str | None:
+    r = subprocess.run(["docker", "exec", node, "readlink", "/sys/dev/block/8:0"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def probe_devices(url, t0: float, t1: float, node: str | None, target_pod: str | None = None,
+                  fault_window: tuple[float, float] | None = None) -> dict:
+    w = max(int(t1 - t0), 60)
+    sel = f'{CADV},namespace="ob"'
+    dev = _by(url, f"sum by (device) (increase(container_blkio_device_usage_total{{{sel}}}[{w}s]))", t1, "device")
+    present = bool(_prom(url, f'last_over_time(container_blkio_device_usage_total{{{sel},device="{DISK_DEV}",major="8",minor="0"}}[{w}s])', t1))
+    blk = _scalar(url, f'sum(increase(container_blkio_device_usage_total{{{sel},device="{DISK_DEV}"}}[{w}s]))', t1) or 0.0
+    fs = sum(_scalar(url, f'sum(increase({m}{{{sel},device="{DISK_DEV}"}}[{w}s]))', t1) or 0.0
+             for m in ("container_fs_reads_bytes_total", "container_fs_writes_bytes_total"))
+    tdev = None
+    if target_pod and fault_window:
+        f0, f1 = fault_window
+        fw = max(int(f1 - f0), 30)
+        tdev = _by(url, f'sum by (device) (increase(container_blkio_device_usage_total{{{sel},pod="{target_pod}",container="server"}}[{fw}s]))', f1, "device")
+    return {**device_verdict(dev, present, blk, fs, node_8_0(node) if node else None, tdev), "window": [t0, t1]}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    g = sub.add_parser("gate"); g.add_argument("--prom-url", required=True); g.add_argument("--pods", required=True)
+    g.add_argument("--time", type=float, required=True)
+    v = sub.add_parser("validity"); v.add_argument("--prom-url", required=True); v.add_argument("--node", required=True)
+    v.add_argument("--pod", required=True); v.add_argument("--pre", nargs=2, type=float, required=True)
+    v.add_argument("--fault", nargs=2, type=float, required=True); v.add_argument("--lags", help="jsonl of {t, lag_s}")
+    v.add_argument("--metrics-csv", required=True, help="the exported metrics.csv (decision 2 (i))")
+    d = sub.add_parser("devices"); d.add_argument("--prom-url", required=True); d.add_argument("--start", type=float, required=True)
+    d.add_argument("--end", type=float, required=True); d.add_argument("--node"); d.add_argument("--target-pod")
+    d.add_argument("--fault-window", nargs=2, type=float)
+    i = sub.add_parser("inject"); i.add_argument("--nominal", type=float, required=True); i.add_argument("--fault-check", required=True)
+    a = ap.parse_args(argv)
+    if a.cmd == "gate":
+        r = probe_gate(a.prom_url, json.loads(Path(a.pods).read_text()), a.time); ok = r["passed"]
+    elif a.cmd == "validity":
+        lags = [json.loads(x) for x in Path(a.lags).read_text().splitlines() if x.strip()] if a.lags and Path(a.lags).exists() else []
+        import pandas as pd
+        r = probe_validity(a.prom_url, a.node, a.pod, {"pre": tuple(a.pre), "fault": tuple(a.fault)}, lags,
+                           metrics_df=pd.read_csv(a.metrics_csv))
+        if not lags:
+            r["reasons"].append("no collector lag polls recorded"); r["valid"] = False
+        ok = r["valid"]
+    elif a.cmd == "devices":
+        r = probe_devices(a.prom_url, a.start, a.end, a.node, a.target_pod, tuple(a.fault_window) if a.fault_window else None)
+        ok = r["passed"]
+    else:
+        fc = json.loads(Path(a.fault_check).read_text())
+        r = inject_verdict(a.nominal, fc.get("issued"), fc.get("started"), fc.get("started_definition", ""))
+        if fc.get("result") != "pass":
+            r["valid"] = False; r["reasons"].append("fault-process check did not pass")
+        ok = r["valid"]
+    print(json.dumps(r, indent=1, default=str))
+    raise SystemExit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
