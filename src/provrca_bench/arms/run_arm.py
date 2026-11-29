@@ -173,18 +173,64 @@ def prepare(arm: str, mode: str, input_dir: Path, run: Path, config: Path | None
 
 def solve(case: Path, layer, *, model: str, completion: Callable, max_steps: int,
           max_cost_usd: float | None, temperature: float, prompt_version: str = "2",
-          sink: list | None = None):
-    """RCAEval's own ``run_case`` with the filtered toolkit patched in."""
+          sink: list | None = None, trace: list | None = None):
+    """RCAEval's own ``run_case`` with the filtered toolkit patched in.
+
+    ``trace``, when given, receives one ``{"forced", "cost"}`` entry per model call: whether
+    RCAEval forced the final ``submit`` turn (it passes ``tool_choice`` only then) and the call's
+    cost from RCAEval's own ``litellm_cost``. The wrappers pass everything through unchanged; they
+    only let :func:`stop_limit` say which limit ended the run (analysis review, change 6)."""
     from RCAEval.agent import react
     fix_tool_specs()
     original = react.CaseToolkit
     react.CaseToolkit = filtered_toolkit_class(layer, sink)
+    extra = {}
+    if trace is not None:
+        def traced_completion(**kwargs):
+            trace.append({"forced": "tool_choice" in kwargs, "cost": None})
+            return completion(**kwargs)
+
+        def traced_cost(response):
+            c = react.litellm_cost(response)
+            if trace:
+                trace[-1]["cost"] = c
+            return c
+
+        extra = {"completion": traced_completion, "cost": traced_cost}
     try:
         return react.run_case(str(case), model, max_steps=max_steps, max_cost_usd=max_cost_usd,
-                              temperature=temperature, completion=completion,
-                              prompt_version=prompt_version)
+                              temperature=temperature, prompt_version=prompt_version,
+                              **{"completion": completion, **extra})
     finally:
         react.CaseToolkit = original
+
+
+def stop_limit(prediction: dict, *, max_steps: int, max_cost_usd: float | None,
+               trace: list | None = None) -> str | None:
+    """Which limit stopped the run: ``None``, ``"steps"`` or ``"cost"`` (analysis review, change
+    6). RCAEval's ``run_case`` forces a final ``submit`` turn when, before a call, ``steps >=
+    max_steps`` or ``cost >= max_cost_usd``; that turn is always the last. With a ``trace`` the
+    answer is exact (the last call was forced; cost before it reached the cap, else steps). Without
+    one it is derived from the result and the caps, for ``no_submit`` runs only. Cost takes
+    precedence when both limits were reached (review section 3)."""
+    usage = prediction.get("usage") or {}
+    if trace:
+        if not trace[-1]["forced"]:
+            return None
+        before = sum(float(t["cost"] or 0.0) for t in trace[:-1])
+        if max_cost_usd is not None and before >= max_cost_usd:
+            return "cost"
+        if len(trace) - 1 >= max_steps:
+            return "steps"
+        return None
+    if prediction.get("stop_reason") != "no_submit":
+        return None
+    cost = usage.get("cost_usd")
+    if max_cost_usd is not None and cost is not None and cost >= max_cost_usd:
+        return "cost"
+    if (usage.get("steps") or 0) - 1 >= max_steps:
+        return "steps"
+    return None
 
 
 def write_outputs(run: Path, prediction: dict, records: list, info: dict) -> None:
@@ -270,13 +316,18 @@ def main(argv: list[str] | None = None) -> int:
     from RCAEval.agent.react import litellm_completion
     completion = paced_completion(litellm_completion(), a.rpm)
     sink: list = []
+    trace: list = []
     try:
         prediction, records = solve(case, layer, model=a.model, completion=completion,
                                     max_steps=a.max_steps, max_cost_usd=a.max_cost_usd,
-                                    temperature=a.temperature, sink=sink)
+                                    temperature=a.temperature, sink=sink, trace=trace)
     except DailyQuotaReached as e:
         print(f"daily quota reached: {e}", file=sys.stderr)
         return EXIT_DAILY_QUOTA
+    info = dict(info, max_steps=a.max_steps, max_cost_usd=a.max_cost_usd,
+                final_turn_forced=bool(trace and trace[-1]["forced"]),
+                stop_limit=stop_limit(prediction, max_steps=a.max_steps,
+                                      max_cost_usd=a.max_cost_usd, trace=trace))
     write_outputs(a.run, prediction, records, info)
     import gzip
     with gzip.open(a.run / "tool_outputs.jsonl.gz", "wt") as f:

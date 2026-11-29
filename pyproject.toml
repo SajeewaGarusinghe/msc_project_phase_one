@@ -30,3 +30,4 @@ packages = ["src/provrca_bench"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["slow: long-running statistical checks (size, coverage, power reproduction)"]
