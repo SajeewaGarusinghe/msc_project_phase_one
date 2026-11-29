@@ -110,7 +110,9 @@ CONTRA = {"R1_ENCLOSURE_FAIL", "R2_STATUS_CONFLICT"}
 OK = {"OK_ENCLOSED", "OK_STATUS"}
 FROZEN = {"route_not_listed": "route_not_listed", "tier_not_allowed": "NA_ROLE",
           "client_cancelled": "client_cancelled", "client_deadline": "client_deadline",
-          "client_generated_possible": "client_generated_possible"}
+          "client_generated_possible": "client_generated_possible",
+          # item 4 (iv), applied after G2-T1b (decisions log 29 Nov): R1-only, client code 14
+          "proxy_timeout_possible": "proxy_timeout_possible"}
 HEALTH = re.compile(r"grpc\.health\.v1\.Health/Check|health|actuator|readyz|livez", re.I)
 # (a) startup banners: Spring Boot, and the Online Boutique services' own start lines
 BANNER = re.compile(
