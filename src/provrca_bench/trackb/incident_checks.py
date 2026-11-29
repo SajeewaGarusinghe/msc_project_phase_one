@@ -9,6 +9,9 @@ probes that feed them. Subcommands (each prints JSON, exit 1 on a failed check):
             node-exporter jobs, collector lag; raw cAdvisor sample counts and gaps are descriptive
   devices   decision 4: the block-device check over a window (+ the node's view of 8:0)
   inject    decision 3: inject_time = the fault process start; invalid if > 5 s after nominal
+  target    dose-rule entry, amended 29 Nov: a restart or OOMKill of the target container during
+            the fault makes the capture invalid for every fault type (capture_incident.sh polls the
+            target's containerStatuses into target-status.jsonl; export_case.sh exits 3 on it)
 
 Thresholds are the pre-registered values; they are module constants, never tuned per run.
 """
@@ -191,6 +194,94 @@ def device_verdict(dev_increase: dict[str, float], sda_series_present: bool, blk
             "blkio_sda": blkio_sda, "fs_rw_sda": fs_rw_sda, "node_8_0": node_8_0, "target_dev": target_dev}
 
 
+# ---- target restart / OOMKill during the fault (dose-rule entry, amended 29 Nov) ----------------
+TARGET_CONTAINER = "server"
+TARGET_POLL_S = 5.0
+TARGET_EDGE_S = 30.0       # the polls must reach within this of both ends of the fault window
+
+
+def target_sample(pods_json: dict, app: str, t: float, container: str = TARGET_CONTAINER) -> dict:
+    """one poll: the target's server container in every pod of `app` (deleting pods included)"""
+    out = []
+    for p in pods_json.get("items", []):
+        if p["metadata"].get("labels", {}).get("app") != app:
+            continue
+        for cs in p.get("status", {}).get("containerStatuses") or []:
+            if cs.get("name") != container:
+                continue
+            term = (cs.get("lastState") or {}).get("terminated")
+            out.append({"pod": p["metadata"]["name"], "uid": p["metadata"].get("uid"), "id": cs.get("containerID"),
+                        "restartCount": cs.get("restartCount"),
+                        "last_terminated": {"reason": term.get("reason"), "finishedAt": term.get("finishedAt")} if term else None})
+    return {"t": t, "containers": out}
+
+
+def _iso_epoch(x):
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(x).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _pods(sample: dict) -> dict:
+    return {(c["pod"], c["uid"]): c for c in sample["containers"]}
+
+
+def target_restart_verdict(samples: list[dict], t0: float, t1: float, edge_s: float = TARGET_EDGE_S) -> dict:
+    """invalid if, over the fault window [t0, t1]: the target's pods (name, uid) change, or a server
+    container's id or restartCount changes; or a lastState terminated (OOMKilled or any reason)
+    finished in [t0, t1]. The baseline is the last poll at or before t0 (else the first poll, which
+    must be within edge_s of t0). The first poll after t1 also counts (polls are discrete): a
+    restart first seen there is valid only if its lastState finishedAt is after t1; a pod change
+    seen there is invalid. Fail-closed: no poll near either end of the window, no server container
+    at the start, or a failed poll inside the window is invalid."""
+    reasons = []
+    ok = [s for s in samples if "containers" in s]
+    errs = [s for s in samples if "containers" not in s and t0 <= s.get("t", -1) <= t1]
+    if errs:
+        reasons.append(f"{len(errs)} target polls failed in the fault window")
+    before = [s for s in ok if s["t"] <= t0]
+    inwin = [s for s in ok if t0 < s["t"] <= t1]
+    after = [s for s in ok if s["t"] > t1][:1]
+    if before:
+        base = before[-1]
+    elif inwin and inwin[0]["t"] - t0 <= edge_s:
+        base = inwin[0]
+    else:
+        return {"valid": False, "reasons": reasons + ["no target poll at the fault start"], "polls": len(ok)}
+    if not (inwin + after) or max(s["t"] for s in inwin + after) < t1 - edge_s:
+        reasons.append("no target poll near the fault end")
+    if not base["containers"]:
+        reasons.append("no target server container at the fault start")
+    b = _pods(base)
+    terminated = set()
+    for s in [base] + inwin + after:
+        for c in s["containers"]:
+            lt = c.get("last_terminated")
+            fin = _iso_epoch(lt.get("finishedAt")) if lt else None
+            if fin is not None and t0 <= fin <= t1:
+                terminated.add(f"{c['pod']}: container terminated ({lt.get('reason')}) at {lt.get('finishedAt')}, inside the fault window")
+    reasons += sorted(terminated)
+    for s in inwin + after:
+        cur = _pods(s)
+        if set(cur) != set(b):
+            reasons.append(f"t={s['t']:.0f}: target pods changed {sorted(p for p, _ in b)} -> {sorted(p for p, _ in cur)}")
+            break
+        moved = [k for k in cur if (cur[k]["id"], cur[k]["restartCount"]) != (b[k]["id"], b[k]["restartCount"])]
+        if not moved:
+            continue
+        if s["t"] > t1:
+            fins = [_iso_epoch((cur[k].get("last_terminated") or {}).get("finishedAt")) for k in moved]
+            if all(f is not None and f > t1 for f in fins):
+                continue          # the restart happened after the fault ended
+        reasons += [f"t={s['t']:.0f}: {k[0]} server container id {b[k]['id']} -> {cur[k]['id']}, "
+                    f"restartCount {b[k]['restartCount']} -> {cur[k]['restartCount']}" for k in moved]
+        break
+    return {"valid": not reasons, "reasons": reasons, "polls": len(ok), "baseline_t": base["t"],
+            "window": [t0, t1]}
+
+
 # ---- probes ------------------------------------------------------------------------------------------
 
 def _prom(url, expr, t):
@@ -276,7 +367,22 @@ def main(argv=None):
     d.add_argument("--end", type=float, required=True); d.add_argument("--node"); d.add_argument("--target-pod")
     d.add_argument("--fault-window", nargs=2, type=float)
     i = sub.add_parser("inject"); i.add_argument("--nominal", type=float, required=True); i.add_argument("--fault-check", required=True)
+    tg = sub.add_parser("target"); tg.add_argument("--status", required=True, help="target-status.jsonl (capture_incident.sh)")
+    tg.add_argument("--fault", nargs=2, type=float, required=True)
+    ts = sub.add_parser("target-sample", help="one poll from `kubectl get pods -o json` on stdin")
+    ts.add_argument("--app", required=True); ts.add_argument("--time", type=float, required=True)
     a = ap.parse_args(argv)
+    if a.cmd == "target-sample":
+        print(json.dumps(target_sample(json.load(sys.stdin), a.app, a.time)))
+        return
+    if a.cmd == "target":
+        p = Path(a.status)
+        samples = [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+        r = target_restart_verdict(samples, *a.fault)
+        if not p.exists():
+            r = {"valid": False, "reasons": [f"no {p.name}: the target was not polled"], "polls": 0}
+        print(json.dumps(r, indent=1))
+        raise SystemExit(0 if r["valid"] else 1)
     if a.cmd == "gate":
         r = probe_gate(a.prom_url, json.loads(Path(a.pods).read_text()), a.time); ok = r["passed"]
     elif a.cmd == "validity":

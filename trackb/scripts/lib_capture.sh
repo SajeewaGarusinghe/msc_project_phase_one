@@ -39,11 +39,12 @@ chaos_process_check() {   # KIND NAME [ISSUED_EPOCH]
 # fault_inject_stressng FAULT TARGET DURATION_S: the scripted injector (disk, socket) inside a
 # capture's stress_inject hook (set INJECT_LEAD=60: the preflight runs first, the exec happens at
 # INJECT, decision 3); blocks for the fault. It reuses the capture's lock (cluster_lock nested).
+# Further args go to the injector (e.g. --workers N, the dose ladder; capture_incident.sh).
 # $RAW/injector-FAULT/injector.json is the action log; export_case.sh takes inject_time from it.
 fault_inject_stressng() {
   local d="$RAW/injector-$1"
-  stress_note injector_exec "{\"fault\": \"$1\", \"target\": \"$2\", \"duration_s\": $3}"
-  PROM_URL=${PROM_URL:-} "$TRACKB/scripts/inject_stressng.sh" "$1" "$2" "$3" "$d" --start-at "$INJECT" || true
+  stress_note injector_exec "$(python3 -c 'import json,sys; print(json.dumps({"fault": sys.argv[1], "target": sys.argv[2], "duration_s": int(sys.argv[3]), "extra_args": sys.argv[4:]}))' "$@")"
+  PROM_URL=${PROM_URL:-} "$TRACKB/scripts/inject_stressng.sh" "$1" "$2" "$3" "$d" --start-at "$INJECT" "${@:4}" || true
   "$PY" -m provrca_bench.trackb.fault_check "$d/injector.json" > "$RAW/fault-check-injector-$1.json" || true
   stress_note injector_done "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({"valid": d["valid"], "inject_time": d["epochs"].get("inject_time"), "invalid_reasons": d["invalid_reasons"], "cleanup_verified": (d.get("cleanup") or {}).get("verified")}))' "$d/injector.json" 2>/dev/null || echo '{"valid": false, "error": "no injector.json"}')"
 }

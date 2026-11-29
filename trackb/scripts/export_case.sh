@@ -19,7 +19,8 @@
 # > 5 s after nominal) and the validity rule on the exported metrics.csv, `up` and collector lag
 # (decision 2 as amended; invalid: the case is removed, exit 3, re-run once with
 # RERUN_OF set); every capture: the device check (CASE/device_check.json). cluster_info.json gets
-# lsblk and a k3d node's /proc/partitions.
+# lsblk and a k3d node's /proc/partitions. A declared fault also needs target-status.jsonl with no
+# restart or OOMKill of the target container in the fault window (exit 3; dose-rule entry, amended).
 . "$(dirname "$0")/lib.sh"
 need_cluster
 RAW=$1; CASE=$2
@@ -71,6 +72,12 @@ PY
   FWIN=(--target-pod "$TPOD" --fault-window "$(python3 -c "import json; print(json.load(open('$RAW/inject-check.json'))['inject_time'])")" "$FEND")
   [ "$FTYPE" = disk ] || FWIN=()
   ISTART=$(python3 -c "import json; print(json.load(open('$RAW/inject-check.json'))['inject_time'])")
+  # dose-rule entry, amended 29 Nov: a restart or OOMKill of the target container during the fault
+  # makes the capture invalid for every fault type (target-status.jsonl from capture_incident.sh;
+  # none = not polled = invalid). Invalid: exit 3 before any case file, re-run once with RERUN_OF.
+  "$PY" -m provrca_bench.trackb.incident_checks target --status "$RAW/target-status.jsonl" \
+    --fault "$ISTART" "$FEND" > "$RAW/target-restart.json" \
+    || { echo "refusing: incident invalid (target container restart/OOMKill during the fault; re-run once with the same parameters, RERUN_OF=$RAW): $(python3 -c "import json; print(json.load(open('$RAW/target-restart.json'))['reasons'])")" >&2; exit 3; }
 fi
 # decision 4: the device check over the capture window
 ANYNODE=${TNODE:-$(k get nodes -o jsonpath='{.items[0].metadata.name}')}
@@ -79,6 +86,7 @@ ANYNODE=${TNODE:-$(k get nodes -o jsonpath='{.items[0].metadata.name}')}
   || { echo "refusing: device check failed: $(python3 -c "import json; print(json.load(open('$RAW/device_check.json'))['reasons'])")" >&2; exit 1; }
 rm -rf "$CASE"; mkdir -p "$CASE"
 cp "$RAW/device_check.json" "$CASE/device_check.json"
+[ -f "$RAW/target-restart.json" ] && cp "$RAW/target-restart.json" "$CASE/target_restart.json"
 [ -f "$RAW/inject-check.json" ] && cp "$RAW/inject-check.json" "$CASE/inject_times.json"
 log "metrics ($START..$END)"
 "$CONVERT" metrics --prometheus-url "http://127.0.0.1:$PORT" --queries "$TRACKB/prometheus/queries-metrics.json" \

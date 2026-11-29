@@ -470,3 +470,49 @@ which is in the test image, not the repo venv). Copies under
 - The worker's `config/provrca/` lacked `track-b.json`/`track-b.lock` and had the older sender map
   (with `loadgenerator`); the local versions were rsynced before the v1 run. Before v2, the chain,
   config, map, `add_sender` and `trackb.otlp` were checked identical (md5) between local and worker.
+
+# Increment 7 tooling: incident capture and dose-rule probes (built 2026-11-29, offline; not yet run)
+
+Decisions log "Dose-rule probes: the statistic and design" (with its same-day amendment, before
+any probe) and "Incident validity rules for Track B".
+
+- **`scripts/capture_incident.sh FAULT TARGET [--workers N] [--label L]`**: one incident-format
+  capture through `run_capture` (fresh start, START gate, 720 s pre, a 700 s fault, 720 s post).
+  `FAULT_TYPE/FAULT_TARGET/FAULT_DURATION` declare the fault in `window.json`. cpu/mem/delay/loss:
+  the committed Chaos Mesh template (`dose_rule template`; `--workers` replaces only the cpu/mem
+  worker count; delay/loss take none), applied at INJECT, `chaos_process_check` with `issued`,
+  deleted at its start + 700 s (at once if the check fails; the chaos `duration` and an EXIT trap
+  are backstops). disk/socket: `fault_inject_stressng` (INJECT_LEAD 60 s, `--workers` passed through;
+  `lib_capture.sh` now forwards extra args). For every type the target's server containerStatuses
+  are polled every 5 s from before the fault to its end + 60 s (`target-status.jsonl`).
+  `stress.json` = plan (fault, target, workers, label, template sha256, rerun fields) + window +
+  actions. Teardown rolls the faulted deployment (recorded only; the next fresh start restarts all),
+  then `finish` (fault-process check; exit 1 without a passing one). Last stdout line: the raw dir.
+- **Target restart / OOMKill (amendment):** `incident_checks target` (`target_restart_verdict`):
+  invalid if, over [inject_time, inject_time + duration], the target's pods change, a server
+  container's id or restartCount changes, or a lastState terminated (OOMKilled or any reason) finished
+  in the window; the first poll after the window counts unless its termination is dated after it;
+  fail-closed on missing polls near either end, a failed poll in the window or no file.
+  `export_case.sh` runs it for every declared fault before any case file is written and exits 3
+  (invalid, the re-run path); `CASE/target_restart.json` keeps it.
+- **`provrca_bench.trackb.dose_rule`**: `increment` = median over [t+60, t+600] − median over
+  [t−600, t−60] on the primary column `<service>_<metric>` (signed; closed intervals on 1 s rows;
+  NaN dropped; empty pre or post window → 0, flagged; column missing → 0 for both). RE2 ranges from
+  the 36 dev cases only (fixture ids), stored in `chaos/re2-dev-dose-ranges.json` (the worker has no
+  dev cases): min, max, median, delta, and the widened `[lo, hi] = [min − δ, max + δ]`,
+  δ = max(resolution, 5 % of |median|), resolution 1 for sockets, 0 otherwise; `decide` uses lo/hi.
+  E.g. checkoutservice socket [13, 13] → [12, 14]; cpu checkoutservice [18.60, 20.60]. Ladder walk
+  (`decide`): up from the committed dose when below on both services (stop at the first step inside
+  on both, or once a service overshoots), down when above on both (smallest inside), otherwise every
+  step (smallest inside); none inside → keep committed and disclose. Monotonic effect in the worker
+  count is assumed (disclosed). CLI: `ranges`, `decide --type T CASE...`, `template`, `committed`.
+- **`scripts/dose_probes.sh TYPE [--workers N]`** (N on the ladder 1, 2, 4, 8; default committed):
+  per service (checkoutservice, currencyservice) `capture_incident.sh` + `export_case.sh` into
+  `out/cases/trackb-ob/dose_probe/<type>-<svc>-w<N>/1`; export exit 3 → re-run once with
+  RERUN_OF/RERUN_INDEX=1, invalid twice → recorded, the step counts as missing; an existing probe is
+  skipped, a label with ledger attempts (`dose_probe/attempts.jsonl`) and no case is refused unless
+  DOSE_PROBE_RETRY=1. Ends with `dose_rule decide` over all probes of the type
+  (`dose_probe/decision-<type>.json`). Takes no lock itself (only run_capture does); another lock
+  holder may run between the two probes.
+- Tests: `tests/test_p5_trackb_doserule.py` (statistic boundaries and NaN, widening boundaries,
+  decide branches, templates, target-restart predicate). Offline stub runs of both scripts passed.
