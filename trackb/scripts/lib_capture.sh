@@ -26,7 +26,7 @@ for p in json.load(sys.stdin)["items"]:
       f="$RAW/logs-follow/${pod}__${ctr}.log"
       [ -e "$f" ] && continue
       : > "$f"
-      ( k -n ob logs -f "$pod" -c "$ctr" --timestamps --since-time="$since" >> "$f" 2>/dev/null & echo $! >> "$RAW/.follow-pids" )
+      ( k -n ob logs -f "$pod" -c "$ctr" --timestamps --since-time="$since" >> "$f" 2>/dev/null 8>&- & echo $! >> "$RAW/.follow-pids" )
     done
     k -n ob get pods -o json > "$RAW/.pods-now.json" 2>/dev/null && python3 - "$RAW" <<'PY'
 import json, sys, pathlib

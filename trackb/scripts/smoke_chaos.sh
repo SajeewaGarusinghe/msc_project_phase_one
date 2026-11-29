@@ -27,8 +27,8 @@ END=$(date +%s)
 k delete -f "$D/chaos.yaml" --wait=true >/dev/null || true
 sleep 20     # the last rate() points need one more scrape
 PORT=${PROM_PORT:-$((19100 + RANDOM % 800))}
-k -n monitoring port-forward svc/prometheus-server "$PORT:80" > /dev/null 2>&1 &
-PF=$!; trap 'kill $PF 2>/dev/null || true' EXIT
+k -n monitoring port-forward svc/prometheus-server "$PORT:80" > /dev/null 2>&1 8>&- &
+PF=$!; trap 'pkill -P $PF 2>/dev/null; kill $PF 2>/dev/null || true' EXIT
 for _ in $(seq 30); do curl -sf "http://127.0.0.1:$PORT/-/ready" >/dev/null && break; sleep 1; done
 K18=()
 if [ "$FAULT" = loss ]; then

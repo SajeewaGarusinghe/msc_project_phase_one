@@ -21,8 +21,8 @@ CONVERT="$REPO/.venv/bin/rcaeval-convert"
 read -r START END INJECT < <(python3 -c "import json; w=json.load(open('$RAW/window.json')); print(w['start'], w['end'], w['nominal_inject_time'])")
 rm -rf "$CASE"; mkdir -p "$CASE"
 PORT=${PROM_PORT:-19091}
-k -n monitoring port-forward svc/prometheus-server "$PORT:80" > "$RAW/port-forward.log" 2>&1 &
-PF=$!; trap 'kill $PF 2>/dev/null || true' EXIT
+k -n monitoring port-forward svc/prometheus-server "$PORT:80" > "$RAW/port-forward.log" 2>&1 8>&- &
+PF=$!; trap 'pkill -P $PF 2>/dev/null; kill $PF 2>/dev/null || true' EXIT
 for _ in $(seq 30); do curl -sf "http://127.0.0.1:$PORT/-/ready" >/dev/null && break; sleep 1; done
 log "metrics ($START..$END)"
 "$CONVERT" metrics --prometheus-url "http://127.0.0.1:$PORT" --queries "$TRACKB/prometheus/queries-metrics.json" \

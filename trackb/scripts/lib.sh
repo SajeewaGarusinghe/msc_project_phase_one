@@ -24,8 +24,11 @@ helm_unstick() {
 }
 need_netchaos() {   # Chaos Mesh NetworkChaos recovers through legacy iptables; on this nftables host the
   # k3d nodes cannot load the module themselves, so without it a delay/loss is applied and never
-  # removed (29 Nov). Load once per boot on the host: sudo modprobe -a ip_tables iptable_filter iptable_mangle
-  grep -q '^ip_tables ' /proc/modules || { echo "host lacks ip_tables: NetworkChaos could not be recovered; refusing" >&2; exit 78; }
+  # removed (29 Nov). Load once per boot on the host: sudo modprobe -a ip_tables iptable_filter iptable_mangle sch_netem
+  # sch_netem too: without it tc fails ("qdisc kind is unknown") and no delay/loss is applied.
+  local m; for m in ip_tables sch_netem; do
+    grep -q "^$m " /proc/modules || { echo "host lacks $m: NetworkChaos would not apply or recover; refusing (sudo modprobe -a ip_tables iptable_filter iptable_mangle sch_netem)" >&2; exit 78; }
+  done
 }
 cluster_lock() {   # one cluster-changing run at a time (29 Nov: two pipelines collided on one chaos object)
   mkdir -p "$OUT"; exec 8>"$OUT/.cluster.lock"
