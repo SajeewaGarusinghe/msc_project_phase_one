@@ -13,7 +13,25 @@
 . "$(dirname "$0")/lib.sh"
 need_cluster
 S="$TRACKB/scripts"; C="$OUT/cases/trackb-ob"
-q() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); v=d['by_caller_operation'].get(sys.argv[2]) or d['all']; print(f\"{max(float(v[sys.argv[3]]), 1.0)/1000:.3f}s\")" "$@"; }
+# Threshold lookup (post-build review fix 2): the key must exist, in either method-name form
+# (Node's currencyservice names server spans "grpc.hipstershop..."); a missing key is FATAL, never a
+# silent fallback to all spans. "__all__" explicitly selects the all-spans quantile.
+q() { python3 - "$@" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); key, col = sys.argv[2], sys.argv[3]
+if key == "__all__":
+    v = d["all"]
+else:
+    caller, _, op = key.partition(" -> ")
+    cands = [key, f"{caller} -> grpc.{op}"]
+    hit = [c for c in cands if c in d["by_caller_operation"]]
+    if not hit:
+        sys.exit(f"stress threshold key not found: {cands}; keys: {sorted(d['by_caller_operation'])}")
+    v = d["by_caller_operation"][hit[0]]
+    print(f"threshold key used: {hit[0]}", file=sys.stderr)
+print(f"{max(float(v[col]), 1.0)/1000:.3f}s")
+PY
+}
 run() {   # KIND: capture + export
   local raw; raw=$("$S/capture_stress.sh" "$1" | tail -1)
   "$S/export_case.sh" "$raw" "$C/stress_$1/1" > "$raw/export.log" 2>&1 || true
@@ -27,9 +45,9 @@ if [ ! -d "$C/clean_baseline/2" ]; then
 fi
 
 P=$("$S/stress_probe.sh" currencyservice currencyservice 150 >/dev/null; ls -d "$OUT"/stress-probe-*-currencyservice | tail -1)/probe.json
-T_FE=$(q "$P" "frontendservice -> hipstershop.CurrencyService/Convert" p75_ms) \
-T_CO=$(q "$P" "checkoutservice -> hipstershop.CurrencyService/Convert" p50_ms) \
-  run proxy_timeout
+T_FE=$(q "$P" "frontendservice -> hipstershop.CurrencyService/Convert" p75_ms) || exit 1
+T_CO=$(q "$P" "checkoutservice -> hipstershop.CurrencyService/Convert" p50_ms) || exit 1
+T_FE=$T_FE T_CO=$T_CO run proxy_timeout
 
 P50_JSON=$("$PY" -m provrca_bench.trackb.stress_probe --endpoints "$C/clean_baseline/2/istio-proxy-access.jsonl" \
            | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["p50_s"]))') \
@@ -38,7 +56,8 @@ P50_JSON=$("$PY" -m provrca_bench.trackb.stress_probe --endpoints "$C/clean_base
 PCT=30 run retries
 
 P=$("$S/stress_probe.sh" productcatalogservice productcatalogservice 150 >/dev/null; ls -d "$OUT"/stress-probe-*-productcatalogservice | tail -1)/probe.json
-PTT=$(q "$P" "__all__" p75_ms) run retries_pertry
+PTT=$(q "$P" "__all__" p75_ms) || exit 1
+PTT=$PTT run retries_pertry
 
 N_RESTARTS=10 run restart
 echo done

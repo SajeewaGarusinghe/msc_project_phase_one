@@ -15,5 +15,6 @@ sleep "$SECS"
 collector_copy "$D/all.jsonl"
 k delete -f "$D/hog.yaml" --wait=true >/dev/null
 "$PY" -m provrca_bench.trackb.stress_probe "$D/all.jsonl" "$L0" "$SVC" "$((T0 + 20))" > "$D/probe.json"
-rm -f "$D/all.jsonl"
+# keep the evidence (post-build review fix 2): the slice's sha256 and size, compressed slice kept
+sha256sum "$D/all.jsonl" > "$D/all.jsonl.sha256"; gzip -f "$D/all.jsonl"
 cat "$D/probe.json"
