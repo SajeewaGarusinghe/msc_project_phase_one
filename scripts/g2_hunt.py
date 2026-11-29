@@ -491,7 +491,9 @@ def trackb_case_stats(p: pd.DataFrame, spans: pd.DataFrame, j: pd.DataFrame, sta
                               for r in jk.to_dict("records")], index=K.index, dtype=object)
     else:
         K["cls"] = "no_access_log"
-    K["in_window"] = in_windows(start[nonok], pd.Series("", index=K.index), [dict(w, service="") for w in swins])
+    # start[K.index], not start[nonok]: with every non-OK span unlisted K is empty, and pandas then adopts
+    # the assigned Series' index, adding an all-NaN row (clean_baseline/2's one OTel Export, 29 Nov 2026)
+    K["in_window"] = in_windows(start[K.index], pd.Series("", index=K.index), [dict(w, service="") for w in swins])
     K["r2"] = K.cid.map(r2_of).fillna("not a matched pair")
     k20 = Counter(zip(K.cls, K.has_srv.map({True: "server_span", False: "no_server_span"}), K.svc, K.meth, K.code,
                       K.r2, K.in_window.map({True: "in_window", False: "outside_window"})))

@@ -477,6 +477,19 @@ def test_k20_scope_an_export_span_with_a_non_ok_code_does_not_block_pass(tmp_pat
     assert "outside the scope" in k["note"] and "'Export', 14" in k["note"]  # reported, not lost
 
 
+def test_k20_only_non_ok_span_unlisted_leaves_no_phantom_row(tmp_path):
+    # clean_baseline/2, 29 Nov 2026: its one non-OK client span was an OTel Export, so the listed K20
+    # frame was empty and pandas adopted the in_window Series' index (an all-NaN row; crash in trackb_rows)
+    case = _write_case(tmp_path, drop=K20_CLEAN | {"ut_timeout", "cancelled"})
+    _add_spans(case, [_span(_hex(88, 1), "", FE, "Export", "opentelemetry.proto.collector.trace.v1.TraceService/Export",
+                            T0 + 40_000_000, 3000, "14", trace="8")])
+    res = g2.one(("trackb", str(case)))
+    assert res["tb"]["k20_excluded_nonok"] == 1
+    assert all(isinstance(k[0], str) for k in res["tb"]["k20"]) and sum(res["tb"]["k20"].values()) == 0
+    _, agg = g2.trackb_rows([res], [])
+    assert agg["k20_status"].startswith("PASS (vacuous")
+
+
 def test_k20_scope_a_listed_route_unjoined_non_ok_gives_inconclusive(tmp_path):
     case = _write_case(tmp_path, drop=K20_CLEAN)
     t = T0 + 40_000_000
