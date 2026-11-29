@@ -81,7 +81,13 @@ run_capture() {
     START=$(date +%s)
   fi
   END=$((START + PRE + POST)); INJECT=$((START + PRE))
-  python3 -c "import json; print(json.dumps({'pre_window_restarts': open('$RAW/pre-window-restarts.txt').read().split(chr(10))[:-1], 'start': $START, 'end': $END, 'nominal_inject_time': $INJECT, 'pre_s': $PRE, 'post_s': $POST, 'fault': None, 'stress': '${STRESS_KIND:-}' or None, 'note': '${WINDOW_NOTE:-clean baseline: no fault injected; inject_time is the capture midpoint}'}))" > "$RAW/window.json"
+  python3 - "$RAW" "$START" "$END" "$INJECT" "$PRE" "$POST" "${STRESS_KIND:-}" "${WINDOW_NOTE:-clean baseline: no fault injected; inject_time is the capture midpoint}" > "$RAW/window.json" <<'PY'
+import json, sys
+raw, start, end, inject, pre, post, stress, note = sys.argv[1:9]
+print(json.dumps({"pre_window_restarts": open(f"{raw}/pre-window-restarts.txt").read().split("\n")[:-1],
+                  "start": int(start), "end": int(end), "nominal_inject_time": int(inject),
+                  "pre_s": int(pre), "post_s": int(post), "fault": None, "stress": stress or None, "note": note}))
+PY
   k -n ob get pods -o json > "$RAW/pods-start.json"
   cp "$RAW/pods-start.json" "$RAW/pods-seen.json"
   local FOLLOW=""
