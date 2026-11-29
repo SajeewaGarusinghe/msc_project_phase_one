@@ -41,7 +41,9 @@ from provrca_bench.verdicts import Reason, Verdict
 
 #: what each arm withholds (proposal §10 arms table)
 DEMOTES = {"D1": frozenset({Verdict.REJECTED.value}),
-           "D4": frozenset({Verdict.REJECTED.value, Verdict.CONTRADICTED.value})}
+           "D4": frozenset({Verdict.REJECTED.value, Verdict.CONTRADICTED.value}),
+           # the P4 comparators (arms/comparators.py): not A3 verdicts, a decision of their own
+           "D2": frozenset({"withheld"}), "D3": frozenset({"withheld"})}
 
 MODES = ("M2", "M2-silent", "M1")
 
@@ -53,6 +55,9 @@ WHY = {
     Reason.R1_ENCLOSURE_FAIL.value: "duration exceeds the caller's wait (R1)",
     Reason.R2_STATUS_CONFLICT.value: "status code conflicts with the code the caller received (R2)",
     Reason.ATTR_MISMATCH.value: "sender does not match the claimed service",
+    # P4 comparators: their own reasons, never A3 codes (they are not ProvRCA's verdicts)
+    "SRC_PRIORITY": "service's own record of a request its caller also recorded (source priority)",
+    "CONSISTENCY_REFUTED": "inconsistent with the service's other telemetry (consistency check)",
 }
 MAX_NOTE_LINES = 12
 
@@ -146,12 +151,34 @@ def build_view(task_view: Path, out_root: Path, *, drop_spans: np.ndarray, drop_
             elif src_case is not None:
                 shutil.copyfile(tmp / src_case, out / name)
             else:                                   # metrics, metrics_raw: never filtered
-                os.link(task_view / name, out / name)
+                try:
+                    os.link(task_view / name, out / name)
+                except OSError:                     # the arm user may not hard-link files it does
+                    os.symlink((task_view / name).resolve(), out / name)   # not own (P4)
     (out / ".complete").write_text("")
     return out
 
 
 # ------------------------------------------------------------------ verdicts of one case
+def scope_columns(task_view: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict, dict]:
+    """The task view's traces and logs (as read for judging) and, for each, the columns a note's
+    scope reads (``t``/``service``/``operation``/``message``/``pattern``), computed with the
+    toolkit's own helpers. Shared by ProvRCA's records and the P4 comparators' (one scope rule)."""
+    from RCAEval.agent.toolkit import mask_message, to_seconds
+
+    tv = Path(task_view)
+    task = json.loads((tv / "task.json").read_text())
+    tr = pd.read_csv(tv / task["files"]["traces"], dtype=str, keep_default_na=False, low_memory=False)
+    lg = pd.read_csv(tv / task["files"]["logs"], dtype=str, keep_default_na=False)
+    span_cols = dict(t=to_seconds(tr["startTime"]).values, service=tr["serviceName"].values,
+                     operation=tr.get("operationName", "").values if "operationName" in tr else "",
+                     message="", pattern="")
+    log_cols = dict(t=to_seconds(lg["timestamp"]).values, service=lg["container_name"].values,
+                    operation="", message=lg["message"].values,
+                    pattern=lg["message"].map(mask_message).values)
+    return tr, lg, span_cols, log_cols
+
+
 def case_records(task_view: Path, cfg: Config, *, attribution: bool = True) -> pd.DataFrame:
     """Every evidence item of a task view with its verdict and the fields the tools scope by.
 
@@ -159,20 +186,9 @@ def case_records(task_view: Path, cfg: Config, *, attribution: bool = True) -> p
     ``split_records``. ``t``/``service``/``operation``/``pattern`` are computed with the toolkit's
     own helpers, so a note's scope is exactly the call's scope.
     """
-    from RCAEval.agent.toolkit import mask_message, to_seconds
-
-    tv = Path(task_view)
-    task = json.loads((tv / "task.json").read_text())
-    tr = pd.read_csv(tv / task["files"]["traces"], dtype=str, keep_default_na=False, low_memory=False)
-    js = judge_spans(tr, cfg, attribution=attribution)
-    spans = js.assign(t=to_seconds(tr["startTime"]).values, service=tr["serviceName"].values,
-                      operation=tr.get("operationName", "").values if "operationName" in tr else "",
-                      message="", pattern="")
-    lg = pd.read_csv(tv / task["files"]["logs"], dtype=str, keep_default_na=False)
-    jl = judge_logs(lg, attribution=attribution)
-    logs = jl.assign(t=to_seconds(lg["timestamp"]).values, service=lg["container_name"].values,
-                     operation="", message=lg["message"].values,
-                     pattern=lg["message"].map(mask_message).values)
+    tr, lg, span_cols, log_cols = scope_columns(task_view)
+    spans = judge_spans(tr, cfg, attribution=attribution).assign(**span_cols)
+    logs = judge_logs(lg, attribution=attribution).assign(**log_cols)
     return pd.concat([spans, logs], ignore_index=True)
 
 
@@ -184,6 +200,10 @@ def drop_masks(records: pd.DataFrame, demote: Iterable[str]) -> tuple[np.ndarray
 
 # ------------------------------------------------------------------ the layer
 def _label(verdict: str, reason: str, detail: str) -> str:
+    if verdict == "withheld":                       # P4 comparators
+        return f"withheld: {WHY[reason]}"
+    if verdict == "kept":
+        return "kept"
     if verdict == Verdict.CONTRADICTED.value:
         return f"contradicted: {WHY[reason]}"
     if verdict == Verdict.REJECTED.value:

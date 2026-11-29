@@ -16,6 +16,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-cov>=5", "scikit-learn>=1.4", "networkx", "requests", "tqdm"]
+# the arm process (P4): LiteLLM pinned to the version G0 measured fix_tool_specs against; the rest
+# is what RCAEval's toolkit and derive import at run time (its own extras pull in torch etc.)
+agent = ["litellm==1.108.3", "scikit-learn==1.9.1", "drain3==0.9.11", "mcp==2.3.0", "networkx", "requests", "tqdm"]  # dev extra minus pytest, plus model client (litellm imports mcp), derive
 
 [build-system]
 requires = ["hatchling"]

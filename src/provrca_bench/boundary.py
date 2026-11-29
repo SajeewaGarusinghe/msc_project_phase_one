@@ -92,8 +92,11 @@ class SealedStore:
 
     def write(self, name: str, data: bytes) -> None:
         """Write one sealed file as the sealer (the store is not writable by anyone else)."""
-        subprocess.run(["sudo", "-n", "-u", self.owner, "--", "tee", str(self.path / name)],
-                       input=data, stdout=subprocess.DEVNULL, check=True,
+        # The file name goes through stdin, not argv: a sealed name can carry a family or dose,
+        # and /proc/<pid>/cmdline is world-readable (senior review 28 Nov, change 3).
+        script = 'IFS= read -r n; case "$n" in */*|.*|"") exit 2;; esac; cat > "$0/$n"'
+        subprocess.run(["sudo", "-n", "-u", self.owner, "--", "sh", "-c", script, str(self.path)],
+                       input=name.encode() + b"\n" + data, stdout=subprocess.DEVNULL, check=True,
                        env={"PATH": "/usr/bin:/bin"})
 
     def remove(self) -> None:
@@ -126,11 +129,14 @@ def lay_out_case(cases_root: Path, case_id: str, variants: dict[str, dict[str, b
 
 
 def launch_arm(argv: list[str], *, cwd: Path, user: str = ARM_USER,
-               timeout: float = 60) -> subprocess.CompletedProcess:
+               timeout: float = 60, home: Path | None = None) -> subprocess.CompletedProcess:
     """Start an arm process as the arm user, inside its own variant directory, with an empty
-    environment apart from PATH. This is the only way the runner may start an arm."""
+    environment apart from PATH and HOME. This is the only way the runner may start an arm.
+    ``home`` defaults to ``cwd``; the P4 runner sets it to the run's private directory, which the
+    operator itself cannot enter. Nothing secret or label-bearing may be put in ``argv``: it is
+    readable by every user through /proc."""
     cmd = ["sudo", "-n", "-u", user, "--", "env", "-i", "PATH=/usr/bin:/bin",
-           f"HOME={cwd}", *argv]
+           f"HOME={home or cwd}", *argv]
     return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, timeout=timeout)
 
 
@@ -237,8 +243,17 @@ def _tool_calls(path: Path) -> Iterator[dict]:
 
 
 def audit_case(*, case_id: str, target: str, family: str, case_dir: Path,
-               trajectory: Path, prompt_version: str = "2") -> CaseAudit:
-    """Scan one case's prompt, replayed tool outputs and trajectory for the target."""
+               trajectory: Path, prompt_version: str = "2",
+               tool_outputs: Path | None = None) -> CaseAudit:
+    """Scan one case's prompt, tool outputs and trajectory for the target.
+
+    Tool outputs are replayed through a raw ``CaseToolkit`` on ``case_dir`` (the G0 pilot, D0), or,
+    with ``tool_outputs`` (the P4 arms' ``tool_outputs.jsonl.gz``), read exactly as the arm's
+    filtered toolkit returned them: a D1/D4 agent saw a view and notes that a raw replay would not
+    reproduce (senior review 28 Nov, change 5). Sizes are checked against the trajectory either way.
+    """
+    import gzip
+
     from RCAEval.agent.prompt import full_prompt
     from RCAEval.agent.toolkit import CaseToolkit
 
@@ -249,9 +264,15 @@ def audit_case(*, case_id: str, target: str, family: str, case_dir: Path,
     audit.prompts_scanned = 1
     audit.hits += scan_text(prompt, target, case_id=case_id, source="prompt")
 
+    recorded = None
+    if tool_outputs is not None:
+        with gzip.open(tool_outputs, "rt") as f:
+            recorded = {r["seq"]: r["text"] for r in map(json.loads, f)}
     for rec in _tool_calls(trajectory):
-        result = kit.call(rec["tool"], rec.get("args") or {})
-        text = json.dumps(result, default=str)
+        if recorded is not None:
+            text = recorded.get(rec["seq"], "")
+        else:
+            text = json.dumps(kit.call(rec["tool"], rec.get("args") or {}), default=str)
         if len(text) != rec.get("result_chars"):
             audit.replay_mismatches.append({"seq": rec["seq"], "tool": rec["tool"],
                                             "recorded": rec.get("result_chars"),
