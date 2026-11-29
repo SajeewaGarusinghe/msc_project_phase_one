@@ -214,6 +214,20 @@ def test_logs_get_no_log_rule_or_attr_mismatch():
     assert list(j.detail) == ["no_log_rule", "claim_not_sender"]
 
 
+def test_judges_pass_sender_map_to_attribution():
+    logs = pd.DataFrame({"container_name": ["frontend", "UNATTRIBUTED", "cart"],
+                         "sender": ["frontend-7d9f", "UNATTRIBUTED", "cart-x"]})
+    j = judge_logs(logs, sender_map={"frontend-7d9f": "frontend"})
+    assert list(j.reason) == ["NO_WITNESS", "ATTR_MISMATCH", "ATTR_MISMATCH"]
+    assert list(j.detail) == ["no_log_rule", "sender_unattributed", "sender_unmapped"]
+    df = pair(cd=1000, sd=10)
+    plain = judge_spans(df, CFG)
+    pods = df.assign(sender=df.sender + "-pod")
+    mapped = judge_spans(pods, CFG, sender_map={s + "-pod": s for s in df.sender})
+    assert mapped.equals(plain)
+    assert set(judge_spans(pods, CFG, sender_map={}).detail) == {"sender_unmapped"}
+
+
 def test_applicability_in_clean():
     df = pd.concat([pair(cd=1000, sd=10), pair(cd=10, sd=500, cc="4").assign(
         spanID=["r2", "c2", "s2"], parentSpanID=["", "r2", "c2"])], ignore_index=True)

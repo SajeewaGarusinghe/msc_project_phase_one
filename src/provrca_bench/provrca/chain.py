@@ -20,6 +20,8 @@ overlay (P2 item 4; decisions log 25 Nov).
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import numpy as np
 import pandas as pd
 
@@ -53,14 +55,17 @@ def _pairs(spans: pd.DataFrame, out: pd.DataFrame) -> pd.DataFrame:
     }, index=srv.index)
 
 
-def judge_spans(spans: pd.DataFrame, cfg: Config, *, attribution: bool = True) -> pd.DataFrame:
+def judge_spans(spans: pd.DataFrame, cfg: Config, *, attribution: bool = True,
+                sender_map: Mapping[str, str] | None = None) -> pd.DataFrame:
+    """``sender_map`` is handed to attribution unread (``None``: identity, Track A)."""
     for c in SPAN_COLUMNS:
         if c not in spans.columns:
             spans = spans.assign(**{c: ""})
     if attribution:
-        bad = attr.rejected_spans(spans)
+        why = attr.span_rejections(spans, sender_map)
     else:
-        bad = pd.Series(False, index=spans.index)
+        why = pd.Series(attr.ACCEPTED, index=spans.index, dtype=object)
+    bad = why != attr.ACCEPTED
     ok = spans[~bad]
     m = match(ok, rejected=spans[bad])
     res = pd.DataFrame({"kind": "span", "record_id": "span:" + spans.spanID.astype(str),
@@ -68,7 +73,8 @@ def judge_spans(spans: pd.DataFrame, cfg: Config, *, attribution: bool = True) -
                         "r1_reason": "", "r1_detail": "", "r2_reason": "", "r2_detail": "",
                         "server_us": "", "client_us": "", "server_code": "", "client_code": ""},
                        index=spans.index)
-    res.loc[bad, ["reason", "detail"]] = [Reason.ATTR_MISMATCH.value, "claim_not_sender"]
+    res.loc[bad, "reason"] = Reason.ATTR_MISMATCH.value
+    res.loc[bad, "detail"] = why[bad].to_numpy()
     res.loc[m.index, ["reason", "detail", "role", "tier", "partner"]] = \
         m[["outcome", "detail", "role", "tier", "partner"]].values
 
@@ -89,11 +95,15 @@ def judge_spans(spans: pd.DataFrame, cfg: Config, *, attribution: bool = True) -
     return res
 
 
-def judge_logs(logs: pd.DataFrame, *, attribution: bool = True) -> pd.DataFrame:
-    bad = attr.rejected_logs(logs) if attribution else pd.Series(False, index=logs.index)
+def judge_logs(logs: pd.DataFrame, *, attribution: bool = True,
+               sender_map: Mapping[str, str] | None = None) -> pd.DataFrame:
+    """``sender_map`` is handed to attribution unread (``None``: identity, Track A)."""
+    why = (attr.log_rejections(logs, sender_map) if attribution
+           else pd.Series(attr.ACCEPTED, index=logs.index, dtype=object))
+    bad = (why != attr.ACCEPTED).to_numpy()
     res = pd.DataFrame({"kind": "log", "record_id": "log:" + logs.index.astype(str),
                         "reason": np.where(bad, Reason.ATTR_MISMATCH.value, Reason.NO_WITNESS.value),
-                        "detail": np.where(bad, "claim_not_sender", attr.LOG_DETAIL)},
+                        "detail": np.where(bad, why.to_numpy(), attr.LOG_DETAIL)},
                        index=logs.index)
     res["verdict"] = res.reason.map(lambda r: VERDICT_OF[Reason(r)].value)
     return res

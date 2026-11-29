@@ -248,6 +248,32 @@ def test_attribution_name_spaces_and_map():
     assert list(attr.rejected_spans(t, {"currencyservice-7d9f-x2": "currencyservice"})) == [False]
 
 
+def test_attribution_fails_closed():
+    """Review of the Track B plan, change 2: an unresolved or unmapped sender entitles no claim."""
+    t = frame(S("a", svc="UNATTRIBUTED", sender="UNATTRIBUTED"),
+              S("b", svc="frontendservice", sender="frontend"),
+              S("c", svc="cartservice", sender="cart-pod-unknown"),
+              S("d", svc="adservice", sender="frontend"))
+    assert list(attr.span_rejections(t)) == ["sender_unattributed", "claim_not_sender",
+                                             "claim_not_sender", "claim_not_sender"]
+    m = {"frontend": "frontendservice", "UNATTRIBUTED": "UNATTRIBUTED"}   # even if mapped
+    assert list(attr.span_rejections(t, m)) == ["sender_unattributed", "", "sender_unmapped",
+                                                "claim_not_sender"]
+    assert list(attr.rejected_spans(t, m)) == [True, False, True, True]
+    assert attr.rejected_spans(t, {}).all()                    # an empty map is closed too
+    logs = pd.DataFrame({"container_name": ["UNATTRIBUTED", "frontend"],
+                         "sender": ["UNATTRIBUTED", "frontend-7d9f"]})
+    assert list(attr.log_rejections(logs, {"frontend-7d9f": "frontend"})) == \
+        ["sender_unattributed", ""]
+
+
+def test_attribution_without_map_is_identity():
+    t = frame(S("a", svc="frontendservice", sender="frontendservice"),
+              S("b", svc="frontendservice", sender="frontend"))
+    assert list(attr.rejected_spans(t)) == [False, True]
+    assert list(attr.span_rejections(t)) == ["", "claim_not_sender"]
+
+
 def test_missing_sender_is_a_configuration_error():
     with pytest.raises(attr.MissingSender):
         attr.rejected_spans(frame(S("a")).drop(columns="sender"))
