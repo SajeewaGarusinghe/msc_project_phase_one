@@ -1,6 +1,8 @@
 # prometheus-community/prometheus 31.0.0 (Prometheus v3.16.0) in namespace `monitoring`.
 # Required change 4: no Pushgateway, no alertmanager, no admin API (the chart only passes
 # --web.enable-admin-api if it is listed in server.extraFlags; it is not, and G1-T3b checks it).
+# Post-build security review fix 6: no lifecycle API either (server.extraFlags and
+# configmapReload below; G1-T3b checks /-/reload and /-/quit are refused).
 # D5: 15 s scrape, matching RE2-OB's texture.
 alertmanager:
   enabled: false
@@ -22,6 +24,15 @@ prometheus-node-exporter:
     enabled: false
   prometheusScrape: false
 server:
+  # The chart's default extraFlags is [web.enable-lifecycle] (values.yaml of prometheus-31.0.0.tgz,
+  # sha256 in versions.lock; its only entry). Setting the list empty drops it, so /-/quit and
+  # /-/reload answer 403 (fix 6: they were a denial of service on the metrics writer from every
+  # namespace but `ob`). The chart's other flags (retention, config.file, storage path, console
+  # paths) come from the template, not from extraFlags, and are unchanged.
+  extraFlags: []
+  # Without the lifecycle API, a config change is applied by restarting Prometheus, not by
+  # /-/reload: 22-prometheus.sh sets podAnnotations.checksum/values to this file's sha256, so a
+  # values change rolls the pod (strategy Recreate, the chart default).
   image:
     digest: sha256:9332054523223e2ddc18d8101799d54a4a8d823b030c53216f063a6c117773cd   # v3.16.0, digests.lock
   global:
@@ -46,6 +57,10 @@ server:
 # up.sh / 22-prometheus.sh; nothing was re-applied when the digests were added.
 configmapReload:
   prometheus:
+    # Off (fix 6): the sidecar only POSTs to http://127.0.0.1:9090/-/reload, which now answers 403,
+    # so it would log failed reloads and never apply a change. Config changes roll the pod instead
+    # (podAnnotations above). Its digest stays here and in digests.lock in case it is re-enabled.
+    enabled: false
     image:
       digest: sha256:cc74ddedad4ab1c49446971f6d51302ad4303d8660a2018af925c7f62c114304   # v0.95.2
 # Scrape jobs. Chart 31.x builds scrape_configs from the `scrapeConfigs` map. The default

@@ -26,8 +26,13 @@ processors:
     error_mode: propagate
     trace_statements:
       - 'set(resource.attributes["provrca.claimed_service"], resource.attributes["service.name"])'
-      - 'set(resource.attributes["provrca.sender"], resource.attributes["k8s.deployment.name"]) where resource.attributes["k8s.deployment.name"] != nil'
-      - 'set(resource.attributes["provrca.sender"], "UNATTRIBUTED") where resource.attributes["k8s.deployment.name"] == nil'
+      # Fail closed, bound to namespace `ob` (post-build security review, fix 3): the sender is
+      # UNATTRIBUTED unless the connection resolved to a Deployment in `ob`. A same-named
+      # Deployment in another namespace (or no namespace: nil) therefore never gets an `ob`
+      # identity, whatever the NetworkPolicy on 4317 allows. UNATTRIBUTED is what attribution
+      # already rejects (sender_unattributed); the ProvRCA rules are unchanged.
+      - 'set(resource.attributes["provrca.sender"], "UNATTRIBUTED")'
+      - 'set(resource.attributes["provrca.sender"], resource.attributes["k8s.deployment.name"]) where resource.attributes["k8s.deployment.name"] != nil and resource.attributes["k8s.namespace.name"] != nil and resource.attributes["k8s.namespace.name"] == "ob"'
   batch:
     timeout: 5s                       # after k8s_attributes: batching drops the client context
 exporters:

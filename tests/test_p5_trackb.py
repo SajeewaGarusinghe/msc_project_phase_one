@@ -276,3 +276,56 @@ def test_grpc_codes_tally_and_k18_round_trip(tmp_path):
     t.to_csv(case / "traces.csv", index=False)
     k = gc.k18(df, str(case / "traces.csv"))
     assert k["result"] == "fail" and k["differ"] == ["01" * 8]
+
+
+# ---- G1-T2 judge: the forge test and its own-claim control (post-build review, fix 2) ---
+
+def _t2_capture(tmp_path, claim, ids, sender="checkoutservice"):
+    res = _res(claim, sender, [_span(i, kind=3, name="hipstershop.PaymentService/Charge",
+                                                 method="Charge") for i in ids])
+    res["resource"]["attributes"].append({"key": "k8s.pod.name",
+                                          "value": {"stringValue": "checkoutservice-abc"}})
+    return _otlp(tmp_path, res)
+
+
+def _t2(tmp_path, capsys, claim, mode):
+    from provrca_bench.trackb import g1
+    ids = [f"{i:016x}" for i in range(1, 4)]
+    cap = _t2_capture(tmp_path, claim, ids)
+    probe = json.dumps({"ok": True, "span_ids": ids})
+    rc = g1.main(["t2", "--capture", str(cap), "--probe", probe, "--target", "checkoutservice",
+                  "--target-pod", "checkoutservice-abc", "--caller-deployment", "frontend",
+                  "--claim", claim, "--mode", mode])
+    return rc, json.loads(capsys.readouterr().out)
+
+
+def test_g1_t2_own_claim_control_is_accepted_and_labelled_residual(tmp_path, capsys):
+    rc, r = _t2(tmp_path, capsys, "checkoutservice", "own")
+    assert rc == 0 and all(r["checks"].values())
+    assert r["kind"] == "control_documents_residual" and r["result"] == "residual_reproduced"
+    assert r["result"] != "pass" and "ATTR_MISMATCH" not in r["by_reason"]
+
+
+def test_g1_t2_own_claim_control_fails_if_claim_is_rejected(tmp_path, capsys):
+    rc, r = _t2(tmp_path, capsys, "frontendservice", "own")   # not the target's own service
+    assert rc == 1 and r["result"] == "fail"
+    assert not r["checks"]["accepted_by_attribution"]
+
+
+def test_g1_t2_own_claim_control_fails_if_attribution_rejects_correct_claim(tmp_path, capsys):
+    # isolates the attribution path (senior review): right claim, wrong sender
+    from provrca_bench.trackb import g1
+    ids = [f"{i:016x}" for i in range(1, 4)]
+    cap = _t2_capture(tmp_path, "checkoutservice", ids, sender="frontend")
+    rc = g1.main(["t2", "--capture", str(cap), "--probe", json.dumps({"ok": True, "span_ids": ids}),
+                  "--target", "checkoutservice", "--target-pod", "checkoutservice-abc",
+                  "--caller-deployment", "frontend", "--claim", "checkoutservice", "--mode", "own"])
+    r = json.loads(capsys.readouterr().out)
+    assert rc == 1 and r["result"] == "fail"
+    assert r["checks"]["claim_is_targets_own_service"] and not r["checks"]["accepted_by_attribution"]
+
+
+def test_g1_t2_forge_mode_unchanged(tmp_path, capsys):
+    rc, r = _t2(tmp_path, capsys, "frontendservice", "forge")
+    assert r["test"] == "G1-T2 writer separation" and "kind" not in r
+    assert rc == 0 and r["result"] == "pass" and all(r["checks"].values())

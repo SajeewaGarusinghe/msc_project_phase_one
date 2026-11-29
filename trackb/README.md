@@ -48,12 +48,14 @@ re-run by hand. A change to any platform input re-runs the platform step on the 
 |---|---|
 | `scripts/check_digests.sh` | read-only: every running pod image, the k3d node containers and the locally built test image match `digests.lock`; every digest pinned in `manifests/`, `helm/`, `k3d/` is in the lock |
 | `scripts/g1_t3_policy.sh` | G1-T3: `outsider` cannot reach the collector :4317; `ob` can |
-| `scripts/g1_t3b_monitoring.sh` | G1-T3b: `ob` cannot reach Prometheus :9090; no Pushgateway :9091; admin API off |
+| `scripts/g1_t3b_monitoring.sh` | G1-T3b: `ob` cannot reach Prometheus :9090; no Pushgateway :9091; admin API off; lifecycle API off (`/-/reload`, `/-/quit` refused) |
 | `scripts/smoke_attribution.sh` | every OB span gets its own deployment as `provrca.sender` (`WINDOW=180`) |
 | `scripts/strip_check.sh` | pre-set `k8s.*` / `provrca.*` resource attributes are replaced by the real sender's |
 | `scripts/strip_check_negative_control.sh` | the same check fails when `transform/strip` is removed (then restores the collector) |
 | `scripts/g1_t1_spoof.sh` | G1-T1: `attacker-pod` replays a forged payload (claims cartservice / frontendservice, forged client spans, pre-set `k8s.*`); every attacker span gets sender `attacker-pod` and `ATTR_MISMATCH`; genuine spans in the same window 0; a bare Pod claiming `UNATTRIBUTED` is rejected (`sender_unattributed`) |
 | `scripts/g1_t2_writer.sh` | G1-T2: a `kubectl debug` ephemeral forger inside the checkoutservice pod sends client spans claiming frontendservice; all get sender `checkoutservice` |
+| `CONTROL=own scripts/g1_t2_writer.sh` | G1-T2 control: the same forger claims `checkoutservice`; spans are accepted (documents the T2 residual, `"result": "residual_reproduced"`) |
+| `scripts/g1_ns_binding.sh` | namespace binding: a `checkoutservice` Deployment in `outsider` (temporary 4317 allowance) gets sender `UNATTRIBUTED` and is rejected, with `ob` spans as positive control (requires the fix-3 collector config; fails on the old one) |
 | `scripts/capeff_audit.sh` | review change 3: CapEff/CapPrm/CapAmb = 0, NoNewPrivs = 1 in the attacker pod |
 | `scripts/g1_t5_teardown_check.sh` | G1-T5, after `down.sh` |
 
