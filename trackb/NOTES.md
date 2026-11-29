@@ -289,43 +289,99 @@ which is in the test image, not the repo venv). Copies under
   so it is the base that build used.
 
 
-# Increment 6: `live_reader` and G1-T4 pre-conversion equivalence (built 2026-11-29, offline)
+# Increment 6: `live_reader` and G1-T4 pre-conversion equivalence (built 2026-11-29, offline; hardened the same day after the increments 5-6 post-build review, points 4-6)
 
 - **What it is (D6):** ProvRCA judges the collector's raw OTLP after capture (the *pre-conversion
   stream*) and the converted case (`rcaeval-convert traces` -> `add_sender` -> `traces.csv`, read
   as the runner reads a task view: `dtype=str`, `keep_default_na=False`; `rcaeval-agent export`
-  hard-links `traces.csv` into the task view unchanged). Verdicts are compared per spanID on
-  (verdict, reason, detail). It is **pre-conversion equivalence, not online judging**.
-- **Independence (change 7):** `src/provrca_bench/trackb/live_reader.py` imports only pandas and
-  the chain (`chain.judge_spans`, `rules.Config`); no RCAEval, `trackb.otlp`, `add_sender` or
-  `trackb.g1` (a unit test parses its imports). Written from the OTLP/JSON encoding; it matches
-  the converter's *definitions*: lower-case hex ids, `duration = floor((end_ns - start_ns)/1000)`
-  µs, `statusCode` = `rpc.grpc.status_code`, else HTTP code / 2 on status ERROR, else 0;
-  `serviceName` = resource `service.name`, `sender` = resource `provrca.sender`. Config
-  `config/provrca/track-b.json`, map `config/provrca/trackb_sender_map.json`.
+  hard-links `traces.csv` into the task view unchanged). It is **pre-conversion equivalence, not
+  online judging**.
+- **What kind of independence (review point 4; decisions log 29 Nov item 6):** `live_reader` is an
+  **independent implementation of a shared specification (RCAEval's converter definitions)**.
+  Independent in code: `src/provrca_bench/trackb/live_reader.py` imports only pandas and the chain
+  (`chain.judge_spans`, `rules.Config`); no RCAEval, `trackb.otlp`, `add_sender` or `trackb.g1`
+  (a unit test parses its imports). Not independent in meaning: its column definitions, the
+  `statusCode` precedence above all, come from the converter's docstring: lower-case hex ids,
+  `duration = floor((end_ns - start_ns)/1000)` µs, `statusCode` = `rpc.grpc.status_code`, else HTTP
+  code / 2 on status ERROR, else 0; `serviceName` = resource `service.name`, `sender` = resource
+  `provrca.sender`. So G1-T4 **guards against parsing and conversion bugs** (a field misread, a
+  unit or rounding slip, rows lost, duplicated or coerced). It does **not** guard against a
+  lossy specification: what the shared definitions drop (span kind, span status beside a gRPC
+  code) is dropped on both sides alike. Config `config/provrca/track-b.json`, map
+  `config/provrca/trackb_sender_map.json`.
+- **Full record compared (review point 5):** per spanID, the multiset of full judged records:
+  verdict, reason, detail, `r1_reason`, `r1_detail`, `r2_reason`, `r2_detail`, `route`, `role`,
+  `tier`, `partner`, `server_us`, `client_us`, `server_code`, `client_code`. Differences are
+  reported per field (`equivalence.field_differences`, `fields_differing`), together with how
+  many ids the old (verdict, reason, detail) key would have flagged (`verdict_key_mismatched`).
+  This matters because `rules.combine` shows R1's reason whenever R1 is `OK_ENCLOSED`, so a
+  change that moves only R2 was invisible to the old key. `rule_coverage` records what each stream
+  exercises (R1/R2 reasons, code pairs, pairs with non-zero codes).
+- **Negative controls (review point 6), every compared stream:** in memory, on a copy of the
+  converted table, one matched pair (preferably `OK_ENCLOSED` with 0/0 codes) gets (a) server
+  `statusCode` -> 13, (b) client `statusCode` -> 14, (c) server duration + 1 s. Each must be
+  detected and name its field; a control that is not detected fails the stream.
+- **Raw-field diagnostics (review point 4); reported, never failing:** OTLP `kind` against the
+  matcher's role (server-role spans not SERVER, client-role spans not CLIENT); `status.code` ERROR
+  with gRPC code 0, and UNSET/OK with a non-zero gRPC code (and ERROR with no gRPC code); per
+  scope container (`scopeSpans` vs the legacy `instrumentationLibrarySpans`; both are read, and a
+  resource carrying both is counted): resources, scopes, spans, scope field-name sets and scope
+  names; and the JSON types the `kind` / `status.code` enums arrive as.
 - **Duplicate span ids** are reported (`duplicates_live`, split by same / different sender) and
-  never dropped: the live table keeps every span in file order, and the comparison is per spanID
-  on the multiset of verdicts. A per-id row-count table itemises any span-count difference. A
-  per-column diff (`column_diffs`) names the conversion step if verdicts ever differ.
-- **Run:** `trackb/scripts/g1_t4_equivalence.sh` (no cluster access) ->
-  `out/g1t4-20261129T095729Z/g1_t4.json`, copied to `Msc-project/09-results/p5/2026-11-29-trackb/inc6/`.
-  **Pass on all three streams**, 0 mismatches, span counts equal, 0 duplicate ids, every chain
-  column identical:
+  never dropped: the live table keeps every span in file order. A per-id row-count table
+  itemises any span-count difference; `column_diffs` names the conversion step if records differ.
+- **Synthetic tests** (`tests/test_p5_g1t4.py`, 17 tests): besides the earlier ones, pairs with
+  `R2_STATUS_CONFLICT` (13/0), `OK_STATUS` on 5/5, and client codes 1, 4 (`grpc_client_generated`:
+  `client_cancelled`, `client_deadline` on both rules) and 14 (`client_generated_possible`, hidden
+  by `combine` behind `OK_ENCLOSED`), each checked on both sides field by field; file-level
+  `statusCode` negative controls on a server and a client span (the client one changes only
+  `r2_reason`, `r2_detail`, `client_code`, and the old key sees nothing); the in-memory controls,
+  and a blind comparison caught by them; the raw diagnostics; the legacy
+  `instrumentationLibrarySpans` form (passes), and a resource carrying both containers (the
+  converter then reads only `scopeSpans`, so G1-T4 fails on span counts, as it should).
+- **Finding (not fixed here; outside this change):** `trackb.add_sender` (via
+  `trackb.otlp.iter_resource_spans`) reads `scopeSpans` only. On a legacy-form stream it refuses
+  loudly (`MissingSender`); it never mis-attributes. RCAEval's converter reads either form. Our
+  collector writes `scopeSpans` only (all resources in all three streams), so nothing is affected
+  today. The legacy test builds the converted side with RCAEval's converter and takes the sender
+  column from a `scopeSpans` rewrite of the same stream.
+- **Run v1** (`out/g1t4-20261129T095729Z`, (verdict, reason, detail) only; kept as
+  `inc6/g1_t4.json`): pass on all three streams. Its real-data duration negative control is
+  `inc6/g1_t4_negative_control.json`.
+- **Run v2** (`trackb/scripts/g1_t4_equivalence.sh`, read-only, no cluster access, niced on the
+  worker) -> `out/g1t4-20261129T101723Z/g1_t4.json`, copied to
+  `Msc-project/09-results/p5/2026-11-29-trackb/inc6/g1_t4_v2.json` (inputs `SHA256SUMS_v2`,
+  identical to v1's). **Pass on all three streams: every field of every record identical**, span
+  counts equal, 0 duplicate ids, every chain column identical, and all 9 negative controls
+  detected with the right field named:
 
-  | Stream | OTLP spans | traces.csv rows | identical |
-  |---|---|---|---|
-  | clean_baseline/1 (capture-20261129T051906Z) | 85,167 | 85,167 | 85,167 |
-  | G1-T1 capture g1t1-20261129T055434Z (converted in the run dir; 50 attacker + 1 UNATTRIBUTED span) | 15,046 | 15,046 | 15,046 |
-  | clean_baseline_payment_oom/1 (capture-20261129T090007Z) | 390,252 | 390,252 | 390,252 |
+  | Stream | OTLP spans = traces.csv rows = identical records | matched pairs | pairs with non-zero codes | negative-control pair |
+  |---|---|---|---|---|
+  | clean_baseline/1 | 85,167 | 35,340 | 0 | frontendservice>productcatalogservice/GetProduct |
+  | G1-T1 g1t1-20261129T055434Z (converted in the run dir) | 15,046 | 6,122 | 0 | recommendationservice>productcatalogservice/ListProducts |
+  | clean_baseline_payment_oom/1 | 390,252 | 164,802 | 4 (13/13, `OK_STATUS`) | recommendationservice>productcatalogservice/ListProducts |
 
-- **Negative control on real data:** one checkoutservice server span in a copy of
-  clean_baseline/1's `traces.csv` lengthened by 1 s -> `fail`, exactly that span mismatched
-  (OK_ENCLOSED -> R1_ENCLOSURE_FAIL), `column_diffs.duration = 1`.
-- **Limits.** The clean streams contain no contradicted verdict and no non-zero gRPC code, so the
-  R1-fail / R2 paths are exercised on real data only by the negative control and in the unit tests
-  (`tests/test_p5_g1t4.py`). The plan's 3 incidents and the full 30 follow when the fault captures
-  exist (increment 7). G1-T1 had no converted case; the script builds one in the run dir exactly as
-  `export_case.sh` does (traces only). `add_sender` refuses duplicate ids, so a stream with them can
-  be judged live-only; the converted side cannot exist for it by design.
+  Controls, the same on all three: server `statusCode` 0->13 changes verdict, reason, `r2_reason`,
+  `server_code`; client `statusCode` 0->14 changes only `r2_reason`, `r2_detail`, `client_code`
+  (**the old key would have passed it**); server duration +1 s changes verdict, reason,
+  `r1_reason`, `server_us`.
+
+  Raw diagnostics: 0 kind/role inconsistencies (every server-role span is SERVER, every
+  client-role span CLIENT; role `none` holds both kinds, roots and unpaired spans); 0 spans with
+  status ERROR and gRPC code 0; 0 with UNSET/OK and a non-zero gRPC code; status ERROR without a
+  gRPC code: 0, 0 and 4 (`frontendservice` spans named `frontend`, in the OOM stream; G1-T1's 2
+  ERROR spans carry a non-zero gRPC code). Every resource uses `scopeSpans`; the scope objects are `scope,spans`; enums
+  arrive as JSON integers; status is absent on all but the ERROR spans.
+- **Limits.** All matched pairs are `OK_ENCLOSED` / `OK_STATUS`: no R1 or R2 contradiction, and
+  non-zero codes only on 4 equal 13/13 pairs. So, on real data, the R1-fail and R2 paths are still
+  exercised only by the controls and the unit tests. The stress captures (`trackb-ob/stress_*/1`,
+  `clean_baseline/2`; codes 1 and 14, AMB pairs, restarts) are the stronger pre-fault test:
+  `SET=stress trackb/scripts/g1_t4_equivalence.sh` (or the default `SET=all`) picks up each that
+  exists. Its raw capture is the dir whose `export.log` ends with the case path, so the export
+  finished; an unfinished export is judged live only, and a case with no raw dir is listed as
+  skipped. None existed at the v2 run, which was not held back for them. `add_sender` refuses
+  duplicate ids, so a stream with them can be judged live only; the converted side cannot exist
+  for it by design.
 - The worker's `config/provrca/` lacked `track-b.json`/`track-b.lock` and had the older sender map
-  (with `loadgenerator`); the local versions were rsynced before the run.
+  (with `loadgenerator`); the local versions were rsynced before the v1 run. Before v2, the chain,
+  config, map, `add_sender` and `trackb.otlp` were checked identical (md5) between local and worker.

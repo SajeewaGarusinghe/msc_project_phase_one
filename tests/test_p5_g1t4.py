@@ -1,7 +1,13 @@
 """P5 increment 6 offline tests: ``trackb.live_reader`` and the G1-T4 pre-conversion equivalence
 check, on a tiny synthetic OTLP/JSON file. The converted side is made the way ``export_case.sh``
 makes it (``RCAEval.convert.otlp`` then ``trackb.add_sender``); the test may import those, the
-reader may not (review change 7).
+reader may not (review change 7). The reader is an independent implementation of a shared
+specification (RCAEval's converter definitions); these tests cover parsing and conversion, not the
+specification's losses.
+
+Post-build review (increments 5-6) points 4-6: the full judged record is compared; statusCode
+negative controls; raw-field diagnostics; R2_STATUS_CONFLICT, OK_STATUS with non-zero codes and
+client codes 1, 4 and 14; the legacy ``instrumentationLibrarySpans`` form.
 """
 from __future__ import annotations
 
@@ -200,3 +206,211 @@ def test_compare_is_per_id_multiset():
     assert lr.compare(a, b)["mismatched"] == 0
     c = a.assign(verdict=["A", "A", "C"])
     assert lr.compare(a, c)["mismatched"] == 1
+
+
+# ---- post-build review points 4-6 -----------------------------------------------------
+# frontend -> checkout PlaceOrder pairs under ROOT, one per code case (server enclosed by client,
+# so R1 holds wherever it applies and only R2 moves)
+CODE_PAIRS = {   # name: (client span id, server span id, client code, server code)
+    "conflict": ("2000000000000020", "2100000000000021", 0, 13),    # R2_STATUS_CONFLICT
+    "ok_nonzero": ("2200000000000022", "2300000000000023", 5, 5),   # OK_STATUS on 5/5
+    "cancelled": ("2400000000000024", "2500000000000025", 1, 0),    # grpc_client_generated 1
+    "deadline": ("2600000000000026", "2700000000000027", 4, 0),     # grpc_client_generated 4
+    "unavailable": ("2800000000000028", "2900000000000029", 14, 0), # client_generated_possible
+}
+
+
+def _code_stream(container="scopeSpans"):
+    reqs = _stream()
+    fe, co = [], []
+    for i, (c, sv, cc, sc) in enumerate(CODE_PAIRS.values()):
+        t = 1000001000000 + i * 1000000
+        fe.append(_span(c, ROOT, "hipstershop.CheckoutService/PlaceOrder", 3, str(t),
+                        str(t + 900000), _grpc("PlaceOrder", str(cc))))
+        co.append(_span(sv, c, "hipstershop.CheckoutService/PlaceOrder", 2, str(t + 100000),
+                        str(t + 800000), _grpc("PlaceOrder", str(sc))))
+    # raw-field cases: the conflict's server span says status ERROR (agreeing); the 5/5 server
+    # span says ERROR too; the 14-client span keeps status UNSET with a non-zero code; one
+    # server span says ERROR with gRPC code 0; one client span has kind INTERNAL
+    co[0]["status"] = {"code": 2}
+    co[1]["status"] = {"code": "STATUS_CODE_ERROR"}
+    co[2]["status"] = {"code": 2}                       # ERROR, gRPC 0
+    fe[3]["kind"] = 1                                   # a client-role span of kind INTERNAL
+    r_fe = _res("frontendservice", "frontend", fe)
+    r_co = _res("checkoutservice", "checkoutservice", co)
+    if container != "scopeSpans":
+        for r in (r_fe, r_co):
+            r[container] = [{"instrumentationLibrary": {"name": "t"}, "spans":
+                             r.pop("scopeSpans")[0]["spans"]}]
+    reqs.append({"resourceSpans": [r_fe, r_co]})
+    return reqs
+
+
+def _rec(j, sid):
+    r = j[j.spanID == sid.lower()]
+    assert len(r) == 1
+    return r.iloc[0]
+
+
+def test_full_record_on_code_cases(tmp_path):
+    otlp = _write(tmp_path / "o.jsonl", _code_stream())
+    traces = _convert(otlp, tmp_path / "case")
+    res = lr.g1_t4(otlp, traces, controls=True)
+    assert res["result"] == "pass", res["fail_reasons"]
+    eq = res["equivalence"]
+    assert eq["fields_compared"] == lr.RECORD_FIELDS and eq["mismatched"] == 0
+    assert eq["identical"] == 7 + 2 * len(CODE_PAIRS)
+    cfg, smap = lr.Config.load(lr.TRACKB_CONFIG), lr.load_sender_map()
+    for side in (lr.read_otlp(otlp)[0], lr.read_converted(traces)):
+        j = lr.judge(side, cfg, smap)
+        r = {k: _rec(j, v[1]) for k, v in CODE_PAIRS.items()}
+        assert (r["conflict"].reason, r["conflict"].verdict) == ("R2_STATUS_CONFLICT", "contradicted")
+        assert (r["conflict"].r1_reason, r["conflict"].r2_reason) == ("OK_ENCLOSED", "R2_STATUS_CONFLICT")
+        assert (r["conflict"].server_code, r["conflict"].client_code) == ("13", "0")
+        # OK_STATUS with non-zero codes on both sides; combine() shows R1's OK_ENCLOSED
+        assert r["ok_nonzero"].reason == "OK_ENCLOSED" and r["ok_nonzero"].r2_reason == "OK_STATUS"
+        assert (r["ok_nonzero"].server_code, r["ok_nonzero"].client_code) == ("5", "5")
+        for k, d in (("cancelled", "client_cancelled"), ("deadline", "client_deadline")):
+            assert (r[k].r1_reason, r[k].r1_detail) == ("NA_BOUNDARY", d)
+            assert (r[k].r2_reason, r[k].r2_detail) == ("NA_STATUS_LOSSY", d)
+        u = r["unavailable"]
+        assert (u.reason, u.r1_reason) == ("OK_ENCLOSED", "OK_ENCLOSED")   # R2 hidden by combine
+        assert (u.r2_reason, u.r2_detail, u.client_code) == ("NA_STATUS_LOSSY",
+                                                             "client_generated_possible", "14")
+        assert u.route == "frontendservice>checkoutservice/PlaceOrder" and u.tier == "STRONG"
+        assert u.partner == CODE_PAIRS["unavailable"][0].lower()
+    cov = eq["live_rule_coverage"]
+    assert cov["pairs_server_code_nonzero"] == 2 and cov["pairs_client_code_nonzero"] == 4
+    assert cov["r2"]["R2_STATUS_CONFLICT/"] == 1
+
+
+@pytest.mark.parametrize("which,row,code,field", [
+    ("server", "conflict_srv", "13", "server_code"), ("client", "c1", "14", "client_code")])
+def test_status_code_negative_control_on_file(tmp_path, which, row, code, field):
+    """A conversion step that changes statusCode makes G1-T4 fail and names the field. The client
+    case moves only R2 (combine keeps R1's OK_ENCLOSED), so the old (verdict, reason, detail)
+    comparison would have passed it."""
+    otlp = _write(tmp_path / "o.jsonl", _stream())
+    traces = _convert(otlp, tmp_path / "case")
+    t = lr.read_converted(traces)
+    sid = S1.lower() if which == "server" else C1.lower()
+    t.loc[t.spanID == sid, "statusCode"] = code
+    t.to_csv(traces, index=False)
+    res = lr.g1_t4(otlp, traces)
+    assert res["result"] == "fail"
+    eq = res["equivalence"]
+    assert eq["mismatched"] == 1 and eq["mismatch_examples"][0]["spanID"] == S1.lower()
+    assert field in eq["fields_differing"] and field in eq["mismatch_examples"][0]["fields"]
+    assert eq["field_differences"]["r2_reason"]["differ"] == 1
+    assert res["column_diffs"]["statusCode"]["differ"] == 1
+    assert "statusCode" not in [c for c, d in res["column_diffs"].items() if d["differ"] == 0]
+    if which == "server":
+        assert eq["verdict_key_mismatched"] == 1 and "verdict" in eq["fields_differing"]
+    else:
+        assert eq["verdict_key_mismatched"] == 0 and "verdict" not in eq["fields_differing"]
+        assert set(eq["fields_differing"]) == {"r2_reason", "r2_detail", "client_code"}
+
+
+def test_in_memory_negative_controls(tmp_path):
+    otlp = _write(tmp_path / "o.jsonl", _stream())
+    res = lr.g1_t4(otlp, _convert(otlp, tmp_path / "case"), controls=True)
+    nc = res["negative_controls"]
+    assert res["result"] == "pass" and nc["ok"]
+    assert nc["target"]["server_spanID"] == S1.lower() and nc["target"]["client_spanID"] == C1.lower()
+    c = {x["control"]: x for x in nc["controls"]}
+    assert c["server_statusCode"]["detected"] and "server_code" in c["server_statusCode"]["fields_differing"]
+    assert c["server_statusCode"]["would_old_check_see_it"]
+    assert c["client_statusCode"]["detected"] and not c["client_statusCode"]["would_old_check_see_it"]
+    assert c["client_statusCode"]["column_diffs"] == {"statusCode": 1}
+    assert "server_us" in c["server_duration"]["fields_differing"]
+
+
+def test_undetected_control_fails_the_stream(tmp_path, monkeypatch):
+    """A blind comparison (one that never reports a mismatch) is caught by the controls."""
+    otlp = _write(tmp_path / "o.jsonl", _stream())
+    traces = _convert(otlp, tmp_path / "case")
+    real = lr.compare
+    monkeypatch.setattr(lr, "compare", lambda a, b, limit=20: real(a, a, limit))
+    res = lr.g1_t4(otlp, traces, controls=True)
+    assert res["result"] == "fail" and "a negative control was not detected" in res["fail_reasons"]
+    assert not any(c["detected"] for c in res["negative_controls"]["controls"])
+
+
+def test_raw_diagnostics(tmp_path):
+    otlp = _write(tmp_path / "o.jsonl", _code_stream())
+    res = lr.g1_t4(otlp)
+    d = res["raw_diagnostics"]
+    k = d["kind_role_inconsistent"]
+    assert k["client_role_kind_not_client"] == 1 and k["server_role_kind_not_server"] == 0
+    assert k["examples"][0]["spanID"] == CODE_PAIRS["deadline"][0].lower()
+    assert d["kind_vs_role"]["server"] == {"SPAN_KIND_SERVER": 2 + len(CODE_PAIRS)}
+    s = d["status_vs_grpc_code"]
+    assert s["error_status_grpc_code_0"] == 1
+    assert s["error_status_grpc_code_0_examples"][0]["spanID"] == CODE_PAIRS["cancelled"][1].lower()
+    # non-zero gRPC codes with status UNSET: clients 5, 1, 4, 14 (the 13 and 5 servers say ERROR)
+    assert s["unset_or_ok_status_grpc_code_nonzero"] == 4
+    assert s["error_status_no_grpc_code"] == 2                      # the HTTP span, the attacker
+    assert d["otel_status_counts"]["ERROR"] == 5
+    st = res["otlp_stats"]
+    assert st["resources_by_scope_container"] == {"scopeSpans": 6}
+    assert st["enum_json_types"]["status.code"]["str"] == 2
+
+
+def _convert_legacy(otlp, norm, case):
+    conv = pytest.importorskip("RCAEval.convert.otlp")
+    from provrca_bench.trackb import add_sender as ads
+    case.mkdir(parents=True, exist_ok=True)
+    conv.read_otlp_traces(str(otlp)).to_csv(case / "traces.csv", index=False)
+    t = pd.read_csv(case / "traces.csv", dtype=str, keep_default_na=False)
+    smap = ads.sender_map([norm])
+    t.assign(sender=t.spanID.map(smap).fillna("")).to_csv(case / "traces.csv", index=False)
+    return case / "traces.csv"
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_legacy_instrumentation_library_spans(tmp_path, both):
+    reqs = _code_stream("instrumentationLibrarySpans")
+    if both:   # a resource carrying both containers: both are read, and it is counted
+        r = reqs[-1]["resourceSpans"][0]
+        r["scopeSpans"] = [{"scope": {"name": "s"}, "spans": [
+            _span("3000000000000030", ROOT, "internal", 1, "1000000000000", "1000000000500")]}]
+    otlp = _write(tmp_path / "o.jsonl", reqs)
+    # trackb.add_sender (via trackb.otlp) reads scopeSpans only, so it refuses the legacy form
+    # loudly (MissingSender) rather than mis-attributing; documented, not changed here. The
+    # converted side is therefore RCAEval's converter on the legacy file, with the sender column
+    # taken from a scopeSpans rewrite of the same stream.
+    from provrca_bench.trackb import add_sender as ads
+    with pytest.raises(ads.MissingSender):
+        _convert(otlp, tmp_path / "refused")
+    norm = []
+    for q in reqs:
+        q = json.loads(json.dumps(q))
+        for r in q["resourceSpans"]:
+            for x in r.pop("instrumentationLibrarySpans", []):
+                r.setdefault("scopeSpans", []).append(x)
+        norm.append(q)
+    norm = _write(tmp_path / "norm.jsonl", norm)
+    rows, st = lr.read_otlp(otlp)
+    sc = st["scope_containers"]["instrumentationLibrarySpans"]
+    assert sc["resources"] == 2 and sc["spans"] == 2 * len(CODE_PAIRS)
+    assert sc["scope_field_names"] == {"instrumentationLibrary,spans": 2}
+    assert sc["scope_names"] == {"t": 2}
+    if not both:
+        assert st["resources_by_scope_container"] == {"scopeSpans": 4,
+                                                      "instrumentationLibrarySpans": 2}
+        assert len(rows) == 7 + 2 * len(CODE_PAIRS)
+        res = lr.g1_t4(otlp, _convert_legacy(otlp, norm, tmp_path / "case"), controls=True)
+        assert res["result"] == "pass", res["fail_reasons"]
+        assert res["equivalence"]["identical"] == 7 + 2 * len(CODE_PAIRS)
+    else:
+        assert st["resources_by_scope_container"]["scopeSpans+instrumentationLibrarySpans"] == 1
+        assert len(rows) == 8 + 2 * len(CODE_PAIRS)
+        # the converter reads only scopeSpans when both exist: G1-T4 must say so, not pass
+        res = lr.g1_t4(otlp, _convert_legacy(otlp, norm, tmp_path / "case"))
+        assert res["result"] == "fail" and "span counts differ" in res["fail_reasons"]
+
+
+def test_wording_is_shared_specification():
+    doc = " ".join(lr.__doc__.split())
+    assert "independent implementation of a shared specification (RCAEval's converter" in doc
+    assert "not against a lossy specification" in lr.WORDING
