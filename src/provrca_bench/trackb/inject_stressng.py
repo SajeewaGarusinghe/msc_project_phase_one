@@ -668,7 +668,8 @@ class Injector:
         return verdict
 
     def validity_check(self):
-        """decision 2 (ii)+(iii) over the fault window and the equal window before it; for a disk fault also
+        """decision 2 (ii)+(iii) over the fault window and the pre window (--pre-start: [pre_start, inject_time),
+        as export_case.sh; else the equal window before it); for a disk fault also
         decision 4's target check (sda and dm-0 agree)"""
         from provrca_bench.trackb import incident_checks as ic
         ep = self.log["epochs"]
@@ -676,9 +677,12 @@ class Injector:
         if not (self.a.prom_url and t0 and t1):
             return
         w = t1 - t0
+        # inc7 review A9: inside a capture the pre window is the export's, [capture START, inject_time)
+        ps = getattr(self.a, "pre_start", None)
+        pre = (ps, t0) if ps else (t0 - w, t0)
         try:
             v = ic.probe_validity(self.a.prom_url, self.node, self.log["identity"]["pod"],
-                                  {"pre": (t0 - w, t0), "fault": (t0, t1)}, self.log["collector_lag"],
+                                  {"pre": pre, "fault": (t0, t1)}, self.log["collector_lag"],
                                   container=self.a.container)
         except Exception as e:
             self.invalid(f"validity check failed to run: {e}")
@@ -717,6 +721,7 @@ def main(argv=None):
     ap.add_argument("--deadman", type=int, default=5)
     ap.add_argument("--scrape-settle", type=float, default=20.0, help="wait after the stop before the validity check")
     ap.add_argument("--start-at", type=float, help="exec at this unix time (the nominal inject time), after the preflight")
+    ap.add_argument("--pre-start", type=float, help="start of the pre window for the validity check (a capture's START)")
     ap.add_argument("--stress-ng-sha256", default=STRESS_NG_SHA256)
     ap.add_argument("--no-prom", action="store_true", help="tests only: run without the Prometheus checks")
     a = ap.parse_args(argv)

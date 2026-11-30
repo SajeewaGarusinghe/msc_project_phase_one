@@ -191,32 +191,54 @@ def position(x: float | None, lo: float, hi: float) -> str:
 
 
 def decide(results: dict[int, dict[str, float | None]], ranges: dict[str, tuple[float, float]],
-           committed: int, ladder=LADDER) -> dict:
+           committed: int, ladder=LADDER, invalid_twice=frozenset(), flagged: dict | None = None) -> dict:
     """Apply the per-type decision to the probes made so far.
 
-    results: {workers: {service: increment or None (probe invalid twice / not available)}};
-    ranges: {service: (min, max)} for this type. Returns {"status": "final" | "pending", "workers",
-    "rule", "disclose", "next_probe", "direction", "positions"}.
+    results: {workers: {service: increment}} of the complete probes; invalid_twice: {(workers,
+    service)} whose probe was invalid twice (recorded missing: the step is done and not inside;
+    inc7 review R4), as distinct from a step not yet probed (pending); flagged: {(workers, service):
+    [flags]} of probes whose primary column is missing or whose post window is empty (inc7 review
+    A2): any flag stops the walk with status "needs_review". ranges: {service: (lo, hi)}, the
+    widened bounds. Returns {"status": "final" | "pending" | "needs_review", "workers", "rule",
+    "disclose", "next_probe", "direction", "positions"}.
 
-    Ladder walk (the entry says only "upwards or downwards from the committed dose"; made explicit
-    here, before any probe): the direction is up if the committed dose is below the range on every
-    service, down if above on every service, both otherwise. Up: the ladder steps above the committed
-    dose in ascending order, stopping at the first inside on both (the smallest inside above it; the
-    steps below it are taken to stay below the range, monotonicity assumed and disclosed), or once a
-    service is above its range (no larger step can bring it back, same assumption). Down: every step
-    below the committed dose is probed and the smallest inside on both is taken. Both: every other
-    ladder step is probed and the smallest inside on both is taken."""
+    Ladder walk (decisions log amendment, before any probe): the direction is up if the committed
+    dose is below the range on every service, down if above on every service, both otherwise. Up:
+    the ladder steps above the committed dose in ascending order, stopping at the first inside on both
+    (the steps below it are taken to stay below the range: monotonicity assumed and disclosed), or once
+    a service is above its range (same assumption). Down: every step below the committed dose is
+    probed and the smallest inside on both is taken. Both: every other ladder step is probed and the
+    smallest inside on both is taken. The committed dose invalid twice on a service leaves the
+    direction unknown: needs_review."""
     svcs = sorted(ranges)
-    pos = {w: {s: position((results.get(w) or {}).get(s), *ranges[s]) for s in svcs} for w in results}
-    ok = lambda w: w in pos and all(p == "inside" for p in pos[w].values())   # noqa: E731
-    base = {"committed": committed, "positions": pos, "ranges": {s: list(ranges[s]) for s in svcs}}
-    if committed not in results:
+    inv = {(int(w), s) for w, s in invalid_twice}
+    steps_seen = sorted(set(results) | {w for w, _ in inv})
+
+    def pos_of(w, s):
+        if (w, s) in inv:
+            return "invalid_twice"
+        if s not in (results.get(w) or {}):
+            return "not_probed"
+        return position(results[w][s], *ranges[s])
+    pos = {w: {s: pos_of(w, s) for s in svcs} for w in steps_seen}
+    done = lambda w: all(pos_of(w, s) != "not_probed" for s in svcs)          # noqa: E731
+    ok = lambda w: all(pos_of(w, s) == "inside" for s in svcs)                # noqa: E731
+    base = {"committed": committed, "positions": pos, "ranges": {s: list(ranges[s]) for s in svcs},
+            "invalid_twice": sorted([w, s] for w, s in inv)}
+    if flagged:
+        return {**base, "status": "needs_review", "workers": None, "next_probe": None, "direction": None,
+                "disclose": False, "flags": {f"w{w}/{s}": v for (w, s), v in sorted(flagged.items())},
+                "rule": "a probe's primary column is missing or its post window empty: no walking, review"}
+    if not done(committed):
         return {**base, "status": "pending", "workers": None, "next_probe": committed, "direction": None,
                 "disclose": False, "rule": "probe the committed dose first"}
     if ok(committed):
         return {**base, "status": "final", "workers": committed, "next_probe": None, "direction": None,
                 "disclose": False, "rule": "committed dose inside RE2's range on both services: keep it"}
     cp = set(pos[committed].values())
+    if "invalid_twice" in cp or "missing" in cp:
+        return {**base, "status": "needs_review", "workers": None, "next_probe": None, "direction": None,
+                "disclose": False, "rule": "the committed dose has no valid probe on a service: direction unknown, review"}
     direction = "up" if cp == {"below"} else "down" if cp == {"above"} else "both"
     if direction == "up":
         steps = [w for w in ladder if w > committed]
@@ -225,20 +247,90 @@ def decide(results: dict[int, dict[str, float | None]], ranges: dict[str, tuple[
     else:
         steps = [w for w in ladder if w != committed]
     for w in steps:
-        if w not in results:
+        if not done(w):
             return {**base, "status": "pending", "workers": None, "next_probe": w, "direction": direction,
                     "disclose": False, "rule": f"committed dose outside; probe the ladder {direction}"}
         if direction == "up" and ok(w):
             break
         if direction == "up" and "above" in pos[w].values():
             break
-    inside_steps = sorted(w for w in steps if w in results and ok(w))
+    inside_steps = sorted(w for w in steps if w in pos and done(w) and ok(w))
     if inside_steps:
         w = inside_steps[0]
         return {**base, "status": "final", "workers": w, "next_probe": None, "direction": direction,
                 "disclose": False, "rule": "smallest ladder worker count inside RE2's range on both services"}
     return {**base, "status": "final", "workers": committed, "next_probe": None, "direction": direction,
             "disclose": True, "rule": "no ladder step inside on both services: keep the committed dose and disclose"}
+
+
+def probe_permitted(decision: dict, workers: int) -> bool:
+    """inc7 review A4: a probe at `workers` is on-rule only as the decision's next step"""
+    return decision.get("status") == "pending" and decision.get("next_probe") == workers
+
+
+# ---- probe bookkeeping (dose_probes.sh; inc7 review R3, R4, A3) -----------------------------------
+
+MARKER = ".export_complete"
+
+
+def label_of(ftype: str, service: str, workers: int) -> str:
+    return f"dose_probe/{ftype}-{service}-w{workers}"
+
+
+def read_ledger(path) -> list[dict]:
+    p = Path(path) if path else None
+    if not p or not p.exists():
+        return []
+    return [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+
+
+def probe_state(label: str, case_dir: Path, ledger: list[dict]) -> dict:
+    """the state of one probe label, from its ledger entries and case dir.
+
+    Ledger stages: "preflight" (refused before INJECT: lock busy, inotify, START gate, ...; never an
+    attempt), "capture" (reached INJECT, per stress-actions.jsonl `inject_reached`; rc), "export" (rc
+    0 done, 3 invalid, other failed), "retry_override" (an operator reset: only later entries count
+    for failure). States: complete (CASE/.export_complete names the RAW of an export rc 0 entry);
+    invalid_twice; export_due (the last entry is a capture rc 0 not yet exported); rerun_due (one
+    invalid export: re-run with RERUN_OF, RERUN_INDEX 1); failed (a
+    captured attempt failed, or an export failed other than invalid, or rc 0 without the marker);
+    todo."""
+    es = [e for e in ledger if e.get("label") == label]
+    last_reset = max((i for i, e in enumerate(es) if e.get("stage") == "retry_override"), default=-1)
+    live = es[last_reset + 1:]
+    exports = [e for e in live if e.get("stage") == "export"]
+    marker = Path(case_dir) / MARKER
+    mk = json.loads(marker.read_text()) if marker.exists() else None
+    ok_raws = {e.get("raw") for e in exports if e.get("rc") == 0}
+    if mk and mk.get("raw") in ok_raws:
+        return {"label": label, "state": "complete", "raw": mk["raw"]}
+    invalid = [e for e in exports if e.get("rc") == 3]
+    failed = [e for e in live if (e.get("stage") == "capture" and e.get("rc") != 0)
+              or (e.get("stage") == "export" and e.get("rc") not in (0, 3))]
+    if ok_raws:
+        failed.append({"reason": "export rc 0 without a matching .export_complete marker"})
+    if failed:
+        return {"label": label, "state": "failed", "entries": failed}
+    if live and live[-1].get("stage") == "capture" and live[-1].get("rc") == 0:
+        return {"label": label, "state": "export_due", "raw": live[-1].get("raw"),
+                "rerun_index": live[-1].get("rerun_index", 0)}
+    if len(invalid) >= 2:
+        return {"label": label, "state": "invalid_twice", "raws": [e.get("raw") for e in invalid]}
+    if len(invalid) == 1:
+        return {"label": label, "state": "rerun_due", "rerun_of": invalid[0].get("raw"), "rerun_index": 1}
+    return {"label": label, "state": "todo", "rerun_index": 0}
+
+
+def ledger_invalid_twice(ftype: str, ledger: list[dict], probe_root: Path) -> set[tuple[int, str]]:
+    out = set()
+    for lab in {e.get("label") for e in ledger if e.get("label")}:
+        m = _PROBE_DIR.search(lab.split("/")[-1])
+        if not m or m["type"] != ftype:
+            continue
+        case = Path(probe_root) / lab.split("/")[-1] / "1"
+        if probe_state(lab, case, ledger)["state"] == "invalid_twice":
+            out.add((int(m["workers"]), m["service"]))
+    return out
 
 
 # ---- probes -----------------------------------------------------------------------------------
@@ -261,27 +353,52 @@ def probe_identity(case_dir: Path) -> tuple[str, str, int]:
     return path_id
 
 
-def evaluate(ftype: str, case_dirs: list[Path], ranges_all: dict) -> dict:
+def probe_flags(inc: dict) -> list[str]:
+    """inc7 review A2: a missing primary column or an empty post window cannot be read as 'below'"""
+    p = inc["primary"]
+    return ["missing_column"] if p.get("missing_column") else ["post_missing"] if p.get("post_missing") else []
+
+
+def cluster_fingerprint(case_dir: Path) -> str | None:
+    sj = Path(case_dir) / "stress.json"
+    if not sj.exists():
+        return None
+    return ((json.loads(sj.read_text())["plan"].get("cluster") or {}).get("fingerprint"))
+
+
+def evaluate(ftype: str, case_dirs: list[Path], ranges_all: dict, ledger: list[dict] | None = None,
+             probe_root: Path | None = None, require_marker: bool = True) -> dict:
+    """increments and the decision over the complete probes of one type. A case without
+    .export_complete is ignored (listed); probes of different cluster fingerprints (images, limits,
+    chaos-daemon image; inc7 review A7) or without one are refused."""
     if ftype not in ranges_all:
         raise SystemExit(f"no RE2 range for {ftype}")
     rng = {s: (ranges_all[ftype][s]["primary"]["lo"], ranges_all[ftype][s]["primary"]["hi"]) for s in SERVICES}
     results: dict[int, dict[str, float | None]] = {}
-    probes = []
+    probes, ignored, flagged, fps = [], [], {}, {}
     for d in case_dirs:
+        d = Path(d)
+        if require_marker and not (d / MARKER).exists():
+            ignored.append(str(d)); continue
         t, svc, w = probe_identity(d)
         if t != ftype:
             raise SystemExit(f"{d}: a {t} probe, not {ftype}")
-        inc = case_increments(Path(d), svc, ftype)
+        inc = case_increments(d, svc, ftype)
         if svc in results.setdefault(w, {}):
             raise SystemExit(f"two probes for ({ftype}, {svc}, w{w}): one probe per (type, service, dose)")
         results[w][svc] = inc["primary"]["increment"]
-        probes.append({"service": svc, "workers": w, **inc})
-    for w in results:
-        for s in SERVICES:
-            results[w].setdefault(s, None)
-    return {"type": ftype, "primary_metric": PRIMARY[ftype], "probes": probes,
+        fl = probe_flags(inc)
+        if fl:
+            flagged[(w, svc)] = fl
+        fps[str(d)] = cluster_fingerprint(d)
+        probes.append({"service": svc, "workers": w, "flags": fl, "cluster_fingerprint": fps[str(d)], **inc})
+    results = {w: v for w, v in results.items() if v}
+    if fps and (None in fps.values() or len(set(fps.values())) > 1):
+        raise SystemExit(f"probes from different or unrecorded cluster states (A7): {fps}")
+    inv = ledger_invalid_twice(ftype, ledger or [], probe_root) if ledger and probe_root else set()
+    return {"type": ftype, "primary_metric": PRIMARY[ftype], "probes": probes, "ignored_incomplete": ignored,
             "re2_secondary": {s: ranges_all[ftype][s]["secondary"] for s in SERVICES},
-            "decision": decide(results, rng, COMMITTED[ftype])}
+            "decision": decide(results, rng, COMMITTED[ftype], invalid_twice=inv, flagged=flagged)}
 
 
 # ---- chaos templates (capture_incident.sh) ------------------------------------------------------
@@ -305,9 +422,18 @@ def template_workers(fault: str, text: str) -> int | None:
     return int(m[0])
 
 
-def fill_template(fault: str, text: str, name: str, target: str, duration: str, workers: int | None = None) -> str:
+def fill_template(fault: str, text: str, name: str, target: str, duration: str, workers: int | None = None,
+                  size: str | None = None) -> str:
     """fill __NAME__/__TARGET__/__DURATION__; ``workers`` replaces only the cpu/mem worker count
-    (every other parameter stays as committed); delay and loss take no workers"""
+    (every other parameter stays as committed); delay and loss take no workers. ``size`` (mem only,
+    default None = the committed size) exists so a later amendment can vary the memory size (inc7
+    review R6: Chaos Mesh documents memory size as the total, not per worker); unused today."""
+    if size is not None:
+        if fault != "mem" or not re.fullmatch(r"[1-9]\d*(KB|MB|GB)", size):
+            raise ValueError(f"size {size!r}: mem only, e.g. 64MB")
+        text, n = re.subn(r'(memory:\s*\{[^}]*size:\s*")[^"]+(")', lambda m: m.group(1) + size + m.group(2), text)
+        if n != 1:
+            raise ValueError(f"mem template: {n} sizes replaced, expected 1")
     if workers is not None:
         if fault not in _STRESSORS_KEY:
             raise ValueError(f"{fault}: the chaos template takes no worker override")
@@ -360,18 +486,24 @@ def main(argv=None):
     g.add_argument("--ranges", default=str(RANGES_FILE))
     g.add_argument("--cases", help="recompute the RE2 ranges from the dev cases instead of the ranges file")
     a2.add_argument("case_dirs", nargs="*")
+    a2.add_argument("--ledger", help="dose_probe/attempts.jsonl: invalid-twice steps (R4)")
+    a2.add_argument("--probe-root", help="the dose_probe dir holding <type>-<svc>-w<N>/1")
+    a5 = sub.add_parser("probe-state", help="state of one probe label (dose_probes.sh)")
+    a5.add_argument("--label", required=True); a5.add_argument("--case", required=True)
+    a5.add_argument("--ledger", required=True)
     a3 = sub.add_parser("template", help="print a filled chaos template (capture_incident.sh)")
     a3.add_argument("--fault", required=True, choices=("cpu", "mem", "delay", "loss"))
     a3.add_argument("--name", required=True)
     a3.add_argument("--target", required=True)
     a3.add_argument("--duration", required=True)
     a3.add_argument("--workers", type=int)
+    a3.add_argument("--size")
     a4 = sub.add_parser("committed", help="print the committed worker count of a fault's template ('null' for delay/loss)")
     a4.add_argument("--fault", required=True, choices=("cpu", "mem", "disk", "socket", "delay", "loss"))
     a = ap.parse_args(argv)
     if a.cmd == "template":
         print(fill_template(a.fault, (TEMPLATES / f"{a.fault}.yaml").read_text(), a.name, a.target, a.duration,
-                            a.workers), end="")
+                            a.workers, a.size), end="")
         return
     if a.cmd == "committed":
         print(json.dumps(template_workers(a.fault, (TEMPLATES / f"{a.fault}.yaml").read_text())))
@@ -391,8 +523,12 @@ def main(argv=None):
                    "ranges": r}
             Path(a.json).write_text(json.dumps(doc, indent=1) + "\n")
         return
+    if a.cmd == "probe-state":
+        print(json.dumps(probe_state(a.label, Path(a.case), read_ledger(a.ledger))))
+        return
     ranges_all = re2_ranges(Path(a.cases)) if a.cases else load_ranges(Path(a.ranges))
-    out = evaluate(a.type, [Path(d) for d in a.case_dirs], ranges_all)
+    out = evaluate(a.type, [Path(d) for d in a.case_dirs], ranges_all, read_ledger(a.ledger),
+                   Path(a.probe_root) if a.probe_root else None)
     print(json.dumps(out, indent=1))
 
 

@@ -18,6 +18,8 @@ fault-process start, used as inject_time for all six types) and ``issued`` when 
 
   python -m provrca_bench.trackb.fault_check chaos-status.json|injector.json [--issued EPOCH]
       -> JSON; exit 1 on fail
+  python -m provrca_bench.trackb.fault_check --injector-exit injector.json
+      -> exit 0 valid, 3 invalid (validity only), 1 not started / cleanup not verified
 """
 from __future__ import annotations
 
@@ -93,16 +95,33 @@ def check_networkchaos(obj: dict) -> dict:
 
 
 def check_injector(log: dict) -> dict:
+    """the fault *process* check for the scripted injector (review of the increment 7 tooling, R2):
+    it fails only when the fault did not start (start check) or its cleanup was not verified. The
+    injector's other invalid reasons (target container change, `up`, collector lag, device check,
+    a late start) are validity, carried as ``validity_reasons``: export_case.sh exits 3 on them
+    (invalid, re-run once), never 1."""
     problems = []
     if not (log.get("start_check") or {}).get("passed"):
         problems.append("injector start check did not pass")
-    if not log.get("valid"):
-        problems += [f"injector invalid: {x}" for x in log.get("invalid_reasons") or ["(no reason recorded)"]]
+        problems += [f"injector invalid: {x}" for x in log.get("invalid_reasons") or []]
+    if not (log.get("cleanup") or {}).get("verified"):
+        problems.append("injector cleanup not verified")
     ep = log.get("epochs") or {}
+    validity = [] if problems else list(log.get("invalid_reasons") or [])
     return {"kind": "inject_stressng", "result": "fail" if problems else "pass", "problems": problems,
+            "validity_reasons": validity, "valid": not problems and not validity and bool(log.get("valid")),
             "started": ep.get("inject_time") if not problems else None, "issued": ep.get("exec_issued"),
             "nominal": ep.get("nominal"),
             "started_definition": "first stress-ng worker started (kernel start time)"}
+
+
+def injector_exit_code(log: dict) -> int:
+    """export_case.sh's classification of an injector run: 0 valid; 3 started and cleaned up but
+    invalid (validity reasons; re-run once); 1 not started or cleanup not verified (stop)"""
+    r = check_injector(log)
+    if r["result"] != "pass":
+        return 1
+    return 0 if r["valid"] else 3
 
 
 def check(obj: dict) -> dict:
@@ -120,7 +139,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("status")
     ap.add_argument("--issued", type=float, help="when the fault was issued (kubectl apply), unix s")
+    ap.add_argument("--injector-exit", action="store_true", help="exit 0/3/1 by injector_exit_code")
     a = ap.parse_args(argv)
+    if a.injector_exit:
+        log = json.loads(Path(a.status).read_text())
+        rc = injector_exit_code(log)
+        print(json.dumps({"exit": rc, **check_injector(log)}, indent=1))
+        raise SystemExit(rc)
     r = check(json.loads(Path(a.status).read_text()))
     if a.issued is not None:
         r["issued"] = a.issued

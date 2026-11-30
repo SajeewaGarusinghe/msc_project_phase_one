@@ -44,7 +44,7 @@ chaos_process_check() {   # KIND NAME [ISSUED_EPOCH]
 fault_inject_stressng() {
   local d="$RAW/injector-$1"
   stress_note injector_exec "$(python3 -c 'import json,sys; print(json.dumps({"fault": sys.argv[1], "target": sys.argv[2], "duration_s": int(sys.argv[3]), "extra_args": sys.argv[4:]}))' "$@")"
-  PROM_URL=${PROM_URL:-} "$TRACKB/scripts/inject_stressng.sh" "$1" "$2" "$3" "$d" --start-at "$INJECT" "${@:4}" || true
+  PROM_URL=${PROM_URL:-} "$TRACKB/scripts/inject_stressng.sh" "$1" "$2" "$3" "$d" --start-at "$INJECT" --pre-start "$START" "${@:4}" || true
   "$PY" -m provrca_bench.trackb.fault_check "$d/injector.json" > "$RAW/fault-check-injector-$1.json" || true
   stress_note injector_done "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({"valid": d["valid"], "inject_time": d["epochs"].get("inject_time"), "invalid_reasons": d["invalid_reasons"], "cleanup_verified": (d.get("cleanup") or {}).get("verified")}))' "$d/injector.json" 2>/dev/null || echo '{"valid": false, "error": "no injector.json"}')"
 }
@@ -191,6 +191,7 @@ PY
   local INJ=""
   if declare -F stress_inject >/dev/null; then
     ( s=$((INJECT - ${INJECT_LEAD:-0} - $(date +%s))); [ "$s" -gt 0 ] && sleep "$s"; stress_inject ) & INJ=$!
+    echo "$INJ" > "$RAW/.hook-pid"     # the caller's exit trap may stop the hook tree (inc7 review R1)
   fi
   log "capturing $((PRE + POST)) s (until $(date -u -d @$END +%H:%M:%SZ))"
   sleep $((END - $(date +%s) + 10))

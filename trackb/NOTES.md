@@ -516,3 +516,45 @@ any probe) and "Incident validity rules for Track B".
   holder may run between the two probes.
 - Tests: `tests/test_p5_trackb_doserule.py` (statistic boundaries and NaN, widening boundaries,
   decide branches, templates, target-restart predicate). Offline stub runs of both scripts passed.
+
+## Increment 7 tooling: senior-review fixes (30 Nov; review `senior_review_inc7_tooling.md`, on top of ae120ea; offline)
+
+- **R1 abort:** `capture_incident.sh`'s EXIT trap, on a non-zero exit, writes `RAW/.abort`, TERMs every
+  descendant of the capture shell (hook subshell, pollers, injector; waits up to 120 s, then KILLs
+  all but an injector still verifying its cleanup, which keeps the lock until it ends) and only then
+  deletes the chaos object (`--timeout=120s`). The hook re-checks `.abort` and the capture shell's
+  liveness right before it applies anything (`_go_ok`). `run_capture` writes `RAW/.hook-pid`.
+  Stub-tested: TERM in the pre-window leaves no process and no apply.
+- **R2:** `fault_check.check_injector` fails only on a failed start check or an unverified cleanup;
+  the injector's other invalid reasons are `validity_reasons`. `export_case.sh` maps
+  `fault_check --injector-exit` to exit 3 (validity: re-run once) or 1 (not started / cleanup).
+  Side effect: `smoke_chaos.sh` now reports an injector run that started and cleaned up as fault
+  process "pass" even with validity reasons (they are in its fault-check.json).
+- **R3:** `export_case.sh` writes `CASE/.export_complete` (RAW, metrics.csv sha256) last. A probe
+  counts (skip, include in the decision) only with that marker naming the RAW of a ledger export rc 0
+  (`dose_rule.probe_state`); `evaluate` ignores cases without it (listed).
+- **R4:** `decide` takes `invalid_twice` {(workers, service)} from the ledger: a recorded-missing
+  step is done and not inside (the walk continues), distinct from a service not yet probed (pending);
+  invalid twice at the committed dose -> `needs_review` (direction unknown).
+- **R5:** `incident_checks inject` exits 3 when a start time exists but is > 5 s late, 1 when there
+  is none; export passes the 3 through.
+- **R6 (code side only):** `fill_template(size=...)` / `capture_incident.sh --size S` (mem only)
+  can vary the memory size if an amendment says so; default unchanged and `dose_probes.sh` never
+  passes it. The memStress size semantics on 2.8.8 are a cluster test to schedule.
+- **R7:** export exits 3 if the target's `container_oom_events_total` increases in the fault window
+  (`incident_checks oom`; absent series = invalid, fail-closed: check that cAdvisor exports it before
+  any probe) and, for Chaos Mesh faults (cpu, mem, delay, loss; A10), if `chaos-liveness.jsonl`
+  (the object polled every 15 s through the fault) shows a failed fault check, AllInjected not True,
+  Paused, changed process identities/records, a failed poll, or no poll within 30 s of either end.
+- **A2:** a probe whose primary column is missing or whose post window is empty -> decision
+  `needs_review`, no walking. **A3:** a capture failing before `inject_reached` (noted at INJECT for
+  every type) is ledger stage `preflight`, not an attempt; after it, a failed attempt; states
+  todo / export_due / rerun_due / invalid_twice / complete / failed (`dose_rule probe-state`).
+  **A4:** `dose_probes.sh` runs only the decision's next step (default) and refuses another unless
+  `DOSE_PROBE_OVERRIDE="<reason>"` (ledger stage `override`). **A5:** a failed rollout restart is
+  recorded, never fatal. **A6:** chaos delete `--timeout=120s`, rc noted. **A7:** the plan records
+  every OB deployment's images and limits and the chaos-daemon image, with a fingerprint;
+  `evaluate` refuses probes with different or missing fingerprints. **A8:** the up-walk stop rule is
+  kept (added to the decisions-log amendment). **A9:** the injector's in-run validity uses the
+  export's pre window ([capture START, inject_time), `--pre-start`).
+- Not done: A1 (record the cpu-ladder prediction), the A10 mid-fault tc check.

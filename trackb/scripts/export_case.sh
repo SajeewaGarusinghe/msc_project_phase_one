@@ -18,7 +18,8 @@
 # invalid injector run (exit 1); a declared fault: inject_time = the fault process start (refused if
 # > 5 s after nominal) and the validity rule on the exported metrics.csv, `up` and collector lag
 # (decision 2 as amended; invalid: the case is removed, exit 3, re-run once with
-# RERUN_OF set); every capture: the device check (CASE/device_check.json). cluster_info.json gets
+# RERUN_OF set); inc7 review: injector validity (R2), a late start (R5), OOM events and chaos
+# liveness (R7) also exit 3, and CASE/.export_complete is written last (R3); every capture: the device check (CASE/device_check.json). cluster_info.json gets
 # lsblk and a k3d node's /proc/partitions. A declared fault also needs target-status.jsonl with no
 # restart or OOMKill of the target container in the fault window (exit 3; dose-rule entry, amended).
 . "$(dirname "$0")/lib.sh"
@@ -39,8 +40,15 @@ if has_fault_artefacts "$RAW"; then faults_all_ran "$RAW" || { echo "refusing: n
 INJ_LOGS=("$RAW"/injector-*/injector.json)
 if [ -e "${INJ_LOGS[0]}" ]; then
   [ "${#INJ_LOGS[@]}" = 1 ] || { echo "more than one injector log in $RAW" >&2; exit 1; }
-  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("valid") else "refusing: injector run not valid: %s" % d.get("invalid_reasons"))' "${INJ_LOGS[0]}" || exit 1
   cp "${INJ_LOGS[0]}" "$RAW/injector.json"
+  # inc7 review R2: started and cleaned up but invalid (container change, `up`, lag, device) -> 3
+  # (invalid, re-run once); not started or cleanup not verified -> 1 (stop)
+  irc=0; "$PY" -m provrca_bench.trackb.fault_check --injector-exit "$RAW/injector.json" > "$RAW/injector-exit.json" || irc=$?
+  case $irc in
+    0) ;;
+    3) echo "refusing: incident invalid (injector validity: $(python3 -c "import json; print(json.load(open('$RAW/injector-exit.json'))['validity_reasons'])"); re-run once, RERUN_OF=$RAW)" >&2; exit 3 ;;
+    *) echo "refusing: injector run not started or cleanup not verified: $(python3 -c "import json; print(json.load(open('$RAW/injector-exit.json'))['problems'])" 2>/dev/null)" >&2; exit 1 ;;
+  esac
 fi
 PORT=${PROM_PORT:-19091}
 k -n monitoring port-forward svc/prometheus-server "$PORT:80" > "$RAW/port-forward.log" 2>&1 8>&- &
@@ -53,8 +61,9 @@ if [ "$FAULT_JSON" != null ]; then
   # decision 3: inject_time = the fault process start (fault-check "started"); invalid if > 5 s late
   FC=("$RAW"/fault-check-*.json)
   [ "${#FC[@]}" = 1 ] || { echo "refusing: a declared fault needs exactly one fault-process check (${#FC[@]})" >&2; exit 1; }
-  "$PY" -m provrca_bench.trackb.incident_checks inject --nominal "$INJECT" --fault-check "${FC[0]}" > "$RAW/inject-check.json" \
-    || { echo "refusing: $(cat "$RAW/inject-check.json")" >&2; exit 1; }
+  # inc7 review R5: a start time that exists but is late -> 3 (invalid, re-run once); none -> 1
+  irc=0; "$PY" -m provrca_bench.trackb.incident_checks inject --nominal "$INJECT" --fault-check "${FC[0]}" > "$RAW/inject-check.json" || irc=$?
+  [ "$irc" = 0 ] || { echo "refusing (exit $irc): $(cat "$RAW/inject-check.json")" >&2; [ "$irc" = 3 ] && exit 3; exit 1; }
   INJECT=$(python3 -c "import json; print(json.load(open('$RAW/inject-check.json'))['inject_time_int'])")
   read -r TPOD TNODE FTYPE FDUR < <(python3 - "$RAW" <<'PY'
 import json, sys, pathlib
@@ -78,6 +87,17 @@ PY
   "$PY" -m provrca_bench.trackb.incident_checks target --status "$RAW/target-status.jsonl" \
     --fault "$ISTART" "$FEND" > "$RAW/target-restart.json" \
     || { echo "refusing: incident invalid (target container restart/OOMKill during the fault; re-run once with the same parameters, RERUN_OF=$RAW): $(python3 -c "import json; print(json.load(open('$RAW/target-restart.json'))['reasons'])")" >&2; exit 3; }
+  # inc7 review R7: no OOM event of the target container in the fault window (a Chaos Mesh memStress
+  # killed by the OOM killer leaves the container running); absent series = invalid
+  "$PY" -m provrca_bench.trackb.incident_checks oom --prom-url "$PROM" --pod "$TPOD" --fault "$ISTART" "$FEND" \
+    > "$RAW/oom-check.json" \
+    || { echo "refusing: incident invalid (OOM events check: $(python3 -c "import json; print(json.load(open('$RAW/oom-check.json'))['reasons'])" 2>/dev/null); re-run once, RERUN_OF=$RAW)" >&2; exit 3; }
+  # inc7 review R7 / A10: a Chaos Mesh fault polled through the fault window (capture_incident.sh)
+  case $FTYPE in cpu|mem|delay|loss)
+    "$PY" -m provrca_bench.trackb.incident_checks chaos-liveness --polls "$RAW/chaos-liveness.jsonl" \
+      --fault "$ISTART" "$FEND" > "$RAW/chaos-liveness.json" \
+      || { echo "refusing: incident invalid (chaos liveness: $(python3 -c "import json; print(json.load(open('$RAW/chaos-liveness.json'))['reasons'])"); re-run once, RERUN_OF=$RAW)" >&2; exit 3; } ;;
+  esac
 fi
 # decision 4: the device check over the capture window
 ANYNODE=${TNODE:-$(k get nodes -o jsonpath='{.items[0].metadata.name}')}
@@ -86,7 +106,7 @@ ANYNODE=${TNODE:-$(k get nodes -o jsonpath='{.items[0].metadata.name}')}
   || { echo "refusing: device check failed: $(python3 -c "import json; print(json.load(open('$RAW/device_check.json'))['reasons'])")" >&2; exit 1; }
 rm -rf "$CASE"; mkdir -p "$CASE"
 cp "$RAW/device_check.json" "$CASE/device_check.json"
-[ -f "$RAW/target-restart.json" ] && cp "$RAW/target-restart.json" "$CASE/target_restart.json"
+for x in target-restart oom-check chaos-liveness; do [ -f "$RAW/$x.json" ] && cp "$RAW/$x.json" "$CASE/${x//-/_}.json"; done
 [ -f "$RAW/inject-check.json" ] && cp "$RAW/inject-check.json" "$CASE/inject_times.json"
 log "metrics ($START..$END)"
 "$CONVERT" metrics --prometheus-url "http://127.0.0.1:$PORT" --queries "$TRACKB/prometheus/queries-metrics.json" \
@@ -140,4 +160,11 @@ log "gRPC codes observed (descriptive; no rule verdicts)"
 log "check the case loads"
 "$PY" -m provrca_bench.trackb.check_case "$CASE" > "$RAW/check_case.json" || true
 grep '"result"' "$RAW/check_case.json" | tail -1
+# inc7 review R3: written last; a probe or incident counts only with this marker (and a ledger rc 0)
+python3 - "$CASE" "$RAW" <<'PY'
+import hashlib, json, sys, time, pathlib
+case, raw = pathlib.Path(sys.argv[1]), sys.argv[2]
+json.dump({"raw": raw, "metrics_csv_sha256": hashlib.sha256((case / "metrics.csv").read_bytes()).hexdigest(),
+           "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, open(case / ".export_complete", "w"))
+PY
 echo "$CASE"

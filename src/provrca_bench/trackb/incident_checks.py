@@ -12,6 +12,12 @@ probes that feed them. Subcommands (each prints JSON, exit 1 on a failed check):
   target    dose-rule entry, amended 29 Nov: a restart or OOMKill of the target container during
             the fault makes the capture invalid for every fault type (capture_incident.sh polls the
             target's containerStatuses into target-status.jsonl; export_case.sh exits 3 on it)
+  oom       inc7 review R7: no increase of the target's container_oom_events_total in the fault
+            window (absent series = invalid, fail-closed)
+  chaos-sample / chaos-liveness   inc7 review R7 / A10: the chaos object polled through the fault;
+            every poll must pass fault_check with unchanged process identities
+  Exit codes for export_case.sh: `inject` exits 3 when a start time exists but is late (R5), 1 when
+  there is none; the others exit 1 when invalid (export_case.sh maps them to 3).
 
 Thresholds are the pre-registered values; they are module constants, never tuned per run.
 """
@@ -162,6 +168,14 @@ def inject_verdict(nominal: float, issued: float | None, started: float | None, 
             "definition": definition}
 
 
+def inject_exit_code(verdict: dict, fault_check_result: str | None) -> int:
+    """inc7 review R5: 0 valid; 3 the fault process started but late (invalid: re-run once); 1 no
+    start time or a failing fault-process check (stop)"""
+    if fault_check_result != "pass" or verdict.get("inject_time") is None:
+        return 1
+    return 0 if verdict["valid"] else 3
+
+
 def _close(a: float, b: float, tol: float = DEV_TOL) -> bool:
     if a == 0 and b == 0:
         return True
@@ -282,6 +296,74 @@ def target_restart_verdict(samples: list[dict], t0: float, t1: float, edge_s: fl
             "window": [t0, t1]}
 
 
+# ---- inc7 review R7: OOM events and chaos liveness through the fault -------------------------------
+CHAOS_POLL_S = 15.0
+
+
+def oom_verdict(series: list[list[tuple[float, float]]], t0: float, t1: float) -> dict:
+    """invalid if any container_oom_events_total series of the target container increases within
+    [t0, t1] (the baseline is its last sample at or before t0, else 0 for a series that appears in
+    the window); no series at all is invalid (fail-closed: the guard would be blind)"""
+    if not series:
+        return {"valid": False, "reasons": ["no container_oom_events_total series for the target"], "increase": None}
+    inc = 0.0
+    for pts in series:
+        pts = sorted(pts)
+        before = [v for t, v in pts if t <= t0]
+        inwin = [v for t, v in pts if t0 < t <= t1]
+        base = before[-1] if before else 0.0
+        if inwin:
+            inc += max(0.0, max(inwin) - base)
+    reasons = [f"container_oom_events_total increased by {inc:g} in the fault window"] if inc > 0 else []
+    return {"valid": not reasons, "reasons": reasons, "increase": inc, "series": len(series)}
+
+
+def probe_oom(url, pod: str, t0: float, t1: float, container: str = "server") -> dict:
+    import requests
+    q = f'container_oom_events_total{{{CADV},namespace="ob",pod="{pod}",container="{container}"}}'
+    r = requests.get(url.rstrip("/") + "/api/v1/query_range",
+                     params={"query": q, "start": t0 - 120, "end": t1 + 30, "step": 15}, timeout=60)
+    r.raise_for_status()
+    series = [[(float(t), float(v)) for t, v in x["values"]] for x in r.json()["data"]["result"]]
+    return {**oom_verdict(series, t0, t1), "query": q, "window": [t0, t1]}
+
+
+def chaos_sample(obj: dict, t: float) -> dict:
+    """one poll of a chaos object: the fault_check verdict and the process identities"""
+    from provrca_bench.trackb import fault_check as fc
+    r = fc.check(obj)
+    st = obj.get("status") or {}
+    ids = sorted([k, v.get("startTime"), v.get("uid"), v.get("memoryStartTime"), v.get("memoryUid")]
+                 for k, v in (st.get("instances") or {}).items())
+    recs = sorted([x.get("id"), x.get("phase")] for x in (st.get("experiment") or {}).get("containerRecords") or [])
+    conds = {c.get("type"): c.get("status") for c in st.get("conditions") or []}
+    return {"t": t, "result": r["result"], "problems": r.get("problems", []), "ids": ids, "records": recs,
+            "all_injected": conds.get("AllInjected"), "paused": conds.get("Paused")}
+
+
+def chaos_liveness_verdict(polls: list[dict], t0: float, t1: float, edge_s: float = 30.0) -> dict:
+    """every poll in [t0, t1] passes fault_check, reports AllInjected, is not paused, and keeps the
+    first poll's process identities and records; polls must reach within edge_s of both ends;
+    a failed poll is invalid (fail-closed on loss of the fault)"""
+    w = [p for p in polls if t0 <= p.get("t", -1) <= t1]
+    reasons = []
+    if not w or w[0]["t"] - t0 > edge_s or t1 - w[-1]["t"] > edge_s:
+        reasons.append("chaos object not polled near both ends of the fault window")
+    first = next((p for p in w if "ids" in p), None)
+    for p in w:
+        if "ids" not in p:
+            reasons.append(f"t={p['t']:.0f}: chaos poll failed"); continue
+        if p["result"] != "pass":
+            reasons.append(f"t={p['t']:.0f}: fault check {p['result']}: {p.get('problems')}")
+        if p.get("all_injected") != "True":
+            reasons.append(f"t={p['t']:.0f}: AllInjected {p.get('all_injected')!r}")
+        if p.get("paused") == "True":
+            reasons.append(f"t={p['t']:.0f}: paused")
+        if first and (p["ids"] != first["ids"] or p["records"] != first["records"]):
+            reasons.append(f"t={p['t']:.0f}: fault process identities changed")
+    return {"valid": not reasons, "reasons": reasons[:20], "polls": len(w), "window": [t0, t1]}
+
+
 # ---- probes ------------------------------------------------------------------------------------------
 
 def _prom(url, expr, t):
@@ -371,7 +453,26 @@ def main(argv=None):
     tg.add_argument("--fault", nargs=2, type=float, required=True)
     ts = sub.add_parser("target-sample", help="one poll from `kubectl get pods -o json` on stdin")
     ts.add_argument("--app", required=True); ts.add_argument("--time", type=float, required=True)
+    o = sub.add_parser("oom"); o.add_argument("--prom-url", required=True); o.add_argument("--pod", required=True)
+    o.add_argument("--fault", nargs=2, type=float, required=True)
+    cs = sub.add_parser("chaos-sample", help="one poll from `kubectl get <chaos> -o json` on stdin")
+    cs.add_argument("--time", type=float, required=True)
+    cl = sub.add_parser("chaos-liveness"); cl.add_argument("--polls", required=True)
+    cl.add_argument("--fault", nargs=2, type=float, required=True)
     a = ap.parse_args(argv)
+    if a.cmd == "chaos-sample":
+        print(json.dumps(chaos_sample(json.load(sys.stdin), a.time)))
+        return
+    if a.cmd == "oom":
+        r = probe_oom(a.prom_url, a.pod, *a.fault)
+        print(json.dumps(r, indent=1))
+        raise SystemExit(0 if r["valid"] else 1)
+    if a.cmd == "chaos-liveness":
+        p = Path(a.polls)
+        polls = [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+        r = chaos_liveness_verdict(polls, *a.fault)
+        print(json.dumps(r, indent=1))
+        raise SystemExit(0 if r["valid"] else 1)
     if a.cmd == "target-sample":
         print(json.dumps(target_sample(json.load(sys.stdin), a.app, a.time)))
         return
@@ -401,7 +502,9 @@ def main(argv=None):
         r = inject_verdict(a.nominal, fc.get("issued"), fc.get("started"), fc.get("started_definition", ""))
         if fc.get("result") != "pass":
             r["valid"] = False; r["reasons"].append("fault-process check did not pass")
-        ok = r["valid"]
+        r["exit"] = inject_exit_code(r, fc.get("result"))
+        print(json.dumps(r, indent=1, default=str))
+        raise SystemExit(r["exit"])
     print(json.dumps(r, indent=1, default=str))
     raise SystemExit(0 if ok else 1)
 

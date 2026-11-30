@@ -139,10 +139,15 @@ def test_fault_check_network_and_injector():
     assert fc.check(net)["result"] == "pass"
     net["status"]["conditions"][0]["status"] = "False"
     assert fc.check(net)["result"] == "fail"
-    good = {"tool": "inject_stressng", "valid": True, "start_check": {"passed": True}, "invalid_reasons": []}
+    good = {"tool": "inject_stressng", "valid": True, "start_check": {"passed": True}, "invalid_reasons": [],
+            "cleanup": {"verified": True}}
     assert fc.check(good)["result"] == "pass"
-    assert fc.check({**good, "valid": False, "invalid_reasons": ["x"]})["result"] == "fail"
+    # inc7 review R2: validity reasons after a clean start and cleanup are not a fault-process failure
+    r = fc.check({**good, "valid": False, "invalid_reasons": ["x"]})
+    assert r["result"] == "pass" and r["validity_reasons"] == ["x"] and not r["valid"]
     assert fc.check({**good, "start_check": {"passed": False}})["result"] == "fail"
+    assert fc.check({**good, "cleanup": {"verified": False}})["result"] == "fail"
+    assert fc.check({k: v for k, v in good.items() if k != "cleanup"})["result"] == "fail"
 
 
 # ---- decision 4: RE2 limits ---------------------------------------------------------------------
@@ -323,6 +328,7 @@ def test_inject_verdict_and_fault_check_started():
                {"operation": "Apply", "type": "Succeeded", "timestamp": "2026-11-29T10:49:59Z"}]}]}}}
     assert fc.check(net)["started"] == pytest.approx(1795949399.0)
     inj_log = {"tool": "inject_stressng", "valid": True, "start_check": {"passed": True}, "invalid_reasons": [],
+               "cleanup": {"verified": True},
                "epochs": {"inject_time": 10.5, "exec_issued": 10.0, "nominal": 10.0}}
     r = fc.check(inj_log)
     assert (r["started"], r["issued"]) == (10.5, 10.0)

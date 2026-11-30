@@ -139,11 +139,38 @@ def test_decide_mixed_probes_every_step_and_takes_smallest():
     assert d["workers"] == 1
 
 
-def test_decide_missing_service_is_not_inside():
-    r = {2: {"checkoutservice": 15.0, "currencyservice": None}}
-    d = dr.decide(r, R, committed=2)
-    assert d["positions"][2]["currencyservice"] == "missing" and d["direction"] == "both"
+def test_decide_invalid_twice_vs_pending():
+    # R4: a service not yet probed at a step is pending; invalid twice is a done, not-inside step
+    d = dr.decide({2: {"checkoutservice": 15.0}}, R, committed=2)
+    assert d["status"] == "pending" and d["next_probe"] == 2
+    d = dr.decide({2: {"checkoutservice": 15.0}}, R, committed=2, invalid_twice={(2, "currencyservice")})
+    assert d["status"] == "needs_review" and d["positions"][2]["currencyservice"] == "invalid_twice"
+    # on a ladder step: the walk continues past it
+    r = res(w2=(5.0, 50.0))
+    d = dr.decide(r, R, committed=2, invalid_twice={(4, "checkoutservice"), (4, "currencyservice")})
+    assert d["status"] == "pending" and d["next_probe"] == 8
+    r = res(w2=(5.0, 50.0), w8=(15.0, 150.0))
+    d = dr.decide(r, R, committed=2, invalid_twice={(4, "checkoutservice"), (4, "currencyservice")})
+    assert d["status"] == "final" and d["workers"] == 8
+    # one service invalid twice at 4, the other not probed yet: still pending at 4
+    d = dr.decide(res(w2=(5.0, 50.0)), R, committed=2, invalid_twice={(4, "checkoutservice")})
+    assert d["status"] == "pending" and d["next_probe"] == 4
+    # everything invalid twice above: final, keep committed and disclose
+    inv = {(w, s) for w in (4, 8) for s in dr.SERVICES}
+    d = dr.decide(res(w2=(5.0, 50.0)), R, committed=2, invalid_twice=inv)
+    assert d["status"] == "final" and d["workers"] == 2 and d["disclose"]
     assert not dr.inside(float("nan"), 0, 1) and dr.position(math.nan, 0, 1) == "missing"
+
+
+def test_decide_flags_need_review():
+    d = dr.decide(res(w2=(0.0, 50.0)), R, committed=2, flagged={(2, "checkoutservice"): ["post_missing"]})
+    assert d["status"] == "needs_review" and d["next_probe"] is None and d["workers"] is None
+
+
+def test_probe_permitted():
+    assert dr.probe_permitted(dr.decide({}, R, committed=2), 2)
+    assert not dr.probe_permitted(dr.decide({}, R, committed=2), 4)
+    assert not dr.probe_permitted(dr.decide(res(w2=(15.0, 150.0)), R, committed=2), 2)
 
 
 # ---- templates, probes, RE2 sources ------------------------------------------------------------
@@ -167,14 +194,17 @@ def test_template_fill_and_worker_override():
         dr.fill_template("cpu", t, "n", "t", "700s", workers=0)
 
 
-def _probe_case(base: Path, ftype: str, svc: str, w: int, pre: float, post: float) -> Path:
+def _probe_case(base: Path, ftype: str, svc: str, w: int, pre: float, post: float, fp="f1", marker=True) -> Path:
     d = base / "dose_probe" / f"{ftype}-{svc}-w{w}" / "1"
     d.mkdir(parents=True)
     t = np.arange(T - 720, T + 721)
     pd.DataFrame({"time": t, f"{svc}_{dr.PRIMARY[ftype]}": np.where(t < T, pre, post),
                   f"{svc}_container-cpu-usage-seconds-total": 1.0}).to_csv(d / "metrics.csv", index=False)
     (d / "inject_time.txt").write_text(str(T))
-    (d / "stress.json").write_text(json.dumps({"plan": {"fault": ftype, "target": svc, "workers": w}}))
+    (d / "stress.json").write_text(json.dumps({"plan": {"fault": ftype, "target": svc, "workers": w,
+                                                         "cluster": {"fingerprint": fp}}}))
+    if marker:
+        (d / dr.MARKER).write_text(json.dumps({"raw": f"/raw/{ftype}-{svc}-w{w}", "metrics_csv_sha256": "x"}))
     return d
 
 
@@ -346,3 +376,145 @@ def test_target_cli_missing_file_invalid(tmp_path, capsys):
     with pytest.raises(SystemExit) as e:
         ic.main(["target", "--status", str(tmp_path / "target-status.jsonl"), "--fault", "1", "2"])
     assert e.value.code == 1 and "not polled" in capsys.readouterr().out
+
+
+# ---- inc7 review: evaluate (markers, fingerprints, flags), probe state, exit codes, OOM, liveness --
+
+def _socket_ranges():
+    w = dr.widen({"min": 5.0, "max": 25.0, "cases": {"a": 5.0, "b": 9.0, "c": 25.0}}, "container-sockets")
+    return {"socket": {s: {"primary": dict(w), "secondary": {}} for s in dr.SERVICES}}
+
+
+def test_evaluate_ignores_incomplete_and_refuses_mixed_clusters(tmp_path):
+    c1 = _probe_case(tmp_path, "socket", "checkoutservice", 2, 10, 20)
+    c2 = _probe_case(tmp_path, "socket", "currencyservice", 2, 10, 30, marker=False)
+    out = dr.evaluate("socket", [c1, c2], _socket_ranges())
+    assert out["ignored_incomplete"] == [str(c2)] and out["decision"]["status"] == "pending"
+    c3 = _probe_case(tmp_path / "b", "socket", "currencyservice", 2, 10, 30, fp="f2")
+    with pytest.raises(SystemExit):
+        dr.evaluate("socket", [c1, c3], _socket_ranges())
+    c4 = _probe_case(tmp_path / "c", "socket", "currencyservice", 2, 10, 30, fp=None)
+    with pytest.raises(SystemExit):
+        dr.evaluate("socket", [c1, c4], _socket_ranges())
+
+
+def test_evaluate_flags_missing_column(tmp_path):
+    c1 = _probe_case(tmp_path, "socket", "checkoutservice", 2, 10, 20)
+    c2 = _probe_case(tmp_path, "socket", "currencyservice", 2, 10, 30)
+    df = pd.read_csv(c2 / "metrics.csv").drop(columns=["currencyservice_container-sockets"])
+    df.to_csv(c2 / "metrics.csv", index=False)
+    d = dr.evaluate("socket", [c1, c2], _socket_ranges())["decision"]
+    assert d["status"] == "needs_review" and d["flags"] == {"w2/currencyservice": ["missing_column"]}
+
+
+def _led(label, stage, rc, raw=None, idx=0):
+    return {"label": label, "stage": stage, "rc": rc, "raw": raw, "rerun_index": idx}
+
+
+def test_probe_state(tmp_path):
+    L = "dose_probe/socket-checkoutservice-w2"
+    case = tmp_path / "socket-checkoutservice-w2" / "1"
+    assert dr.probe_state(L, case, [])["state"] == "todo"
+    # preflight refusals are not attempts
+    assert dr.probe_state(L, case, [_led(L, "preflight", 75, "/r0")])["state"] == "todo"
+    # captured, not exported yet
+    st = dr.probe_state(L, case, [_led(L, "capture", 0, "/r1")])
+    assert st["state"] == "export_due" and st["raw"] == "/r1"
+    led = [_led(L, "capture", 0, "/r1"), _led(L, "export", 3, "/r1")]
+    st = dr.probe_state(L, case, led)
+    assert st["state"] == "rerun_due" and st["rerun_of"] == "/r1" and st["rerun_index"] == 1
+    led2 = led + [_led(L, "capture", 0, "/r2", 1), _led(L, "export", 3, "/r2", 1)]
+    assert dr.probe_state(L, case, led2)["state"] == "invalid_twice"
+    # export rc 0: complete only with the marker naming that raw (R3)
+    ok = led + [_led(L, "capture", 0, "/r2", 1), _led(L, "export", 0, "/r2", 1)]
+    assert dr.probe_state(L, case, ok)["state"] == "failed"
+    case.mkdir(parents=True)
+    (case / dr.MARKER).write_text(json.dumps({"raw": "/other"}))
+    assert dr.probe_state(L, case, ok)["state"] == "failed"
+    (case / dr.MARKER).write_text(json.dumps({"raw": "/r2"}))
+    assert dr.probe_state(L, case, ok)["state"] == "complete"
+    # a marker without a ledger rc 0 is not complete
+    assert dr.probe_state(L, case, led)["state"] == "rerun_due"
+    # a failed attempt (after INJECT) or a failed export -> failed; retry_override resets
+    bad = [_led(L, "capture", 1, "/r3")]
+    assert dr.probe_state(L, tmp_path / "none", bad)["state"] == "failed"
+    assert dr.probe_state(L, tmp_path / "none", [_led(L, "capture", 0, "/r3"), _led(L, "export", 1, "/r3")])["state"] == "failed"
+    assert dr.probe_state(L, tmp_path / "none", bad + [_led(L, "retry_override", 0)])["state"] == "todo"
+    # other labels do not interfere
+    assert dr.probe_state(L, tmp_path / "none", [_led("dose_probe/socket-currencyservice-w2", "capture", 1)])["state"] == "todo"
+
+
+def test_evaluate_with_ledger_invalid_twice(tmp_path):
+    root = tmp_path / "dose_probe"
+    c1 = _probe_case(tmp_path, "socket", "checkoutservice", 2, 10, 20)
+    L = "dose_probe/socket-currencyservice-w2"
+    led = [_led(L, "capture", 0, "/a"), _led(L, "export", 3, "/a"), _led(L, "capture", 0, "/b", 1), _led(L, "export", 3, "/b", 1)]
+    d = dr.evaluate("socket", [c1], _socket_ranges(), led, root)["decision"]
+    assert d["status"] == "needs_review" and d["invalid_twice"] == [[2, "currencyservice"]]
+    d = dr.evaluate("socket", [c1], _socket_ranges(), [], root)["decision"]
+    assert d["status"] == "pending" and d["next_probe"] == 2
+
+
+def test_template_size_hook_default_unchanged():
+    t = (dr.TEMPLATES / "mem.yaml").read_text()
+    assert dr.fill_template("mem", t, "n", "x", "700s") == dr.fill_template("mem", t, "n", "x", "700s", size=None)
+    assert 'size: "128MB"' in dr.fill_template("mem", t, "n", "x", "700s", size="128MB")
+    with pytest.raises(ValueError):
+        dr.fill_template("cpu", (dr.TEMPLATES / "cpu.yaml").read_text(), "n", "x", "700s", size="64MB")
+    with pytest.raises(ValueError):
+        dr.fill_template("mem", t, "n", "x", "700s", size="64")
+
+
+from provrca_bench.trackb import fault_check as fcm  # noqa: E402
+
+
+def test_injector_exit_code():
+    good = {"tool": "inject_stressng", "valid": True, "start_check": {"passed": True}, "invalid_reasons": [],
+            "cleanup": {"verified": True}, "epochs": {"inject_time": 1.0}}
+    assert fcm.injector_exit_code(good) == 0
+    assert fcm.injector_exit_code({**good, "valid": False, "invalid_reasons": ["validity (decision 2): up"]}) == 3
+    assert fcm.injector_exit_code({**good, "valid": False, "start_check": {"passed": False},
+                                   "invalid_reasons": ["start check failed"]}) == 1
+    assert fcm.injector_exit_code({**good, "valid": False, "cleanup": {"verified": False}}) == 1
+
+
+def test_inject_exit_code():
+    assert ic.inject_exit_code(ic.inject_verdict(100.0, 99.0, 104.0, "x"), "pass") == 0
+    assert ic.inject_exit_code(ic.inject_verdict(100.0, 99.0, 106.0, "x"), "pass") == 3     # R5: late start
+    assert ic.inject_exit_code(ic.inject_verdict(100.0, 99.0, None, "x"), "pass") == 1
+    assert ic.inject_exit_code(ic.inject_verdict(100.0, 99.0, 101.0, "x"), "fail") == 1
+
+
+def test_oom_verdict():
+    assert ic.oom_verdict([[(900.0, 0.0), (1100.0, 0.0), (1700.0, 0.0)]], T0, T1)["valid"]
+    assert not ic.oom_verdict([[(900.0, 0.0), (1200.0, 1.0)]], T0, T1)["valid"]
+    # an increase before the window (baseline) or after it does not count
+    assert ic.oom_verdict([[(800.0, 0.0), (950.0, 2.0), (1200.0, 2.0), (1750.0, 3.0)]], T0, T1)["valid"]
+    # boundary: a sample exactly at t1 counts, exactly at t0 is the baseline
+    assert not ic.oom_verdict([[(T0, 0.0), (T1, 1.0)]], T0, T1)["valid"]
+    assert ic.oom_verdict([[(T0, 4.0), (T1, 4.0)]], T0, T1)["valid"]
+    # a series appearing in the window with a count > 0
+    assert not ic.oom_verdict([[(1300.0, 1.0)]], T0, T1)["valid"]
+    # absent series: fail-closed
+    assert not ic.oom_verdict([], T0, T1)["valid"]
+
+
+def _chaos_obj(start="2026-11-29T10:00:00Z", uid="9", injected="True", paused="False"):
+    return {"kind": "StressChaos", "spec": {"stressors": {"cpu": {"workers": 2, "load": 100}}},
+            "status": {"conditions": [{"type": "AllInjected", "status": injected}, {"type": "Paused", "status": paused}],
+                       "instances": {"ob/p/server": {"startTime": start, "uid": uid}},
+                       "experiment": {"containerRecords": [{"id": "ob/p/server", "phase": "Injected"}]}}}
+
+
+def test_chaos_liveness():
+    polls = [ic.chaos_sample(_chaos_obj(), t) for t in range(1005, 1700, 15)]
+    assert ic.chaos_liveness_verdict(polls, T0, T1)["valid"]
+    lost = polls[:20] + [ic.chaos_sample(_chaos_obj(uid="10"), 1310.0)] + polls[21:]
+    assert not ic.chaos_liveness_verdict(lost, T0, T1)["valid"]
+    gone = polls[:20] + [ic.chaos_sample(_chaos_obj(start="1970-01-01T00:00:00Z"), 1310.0)] + polls[21:]
+    assert not ic.chaos_liveness_verdict(gone, T0, T1)["valid"]
+    paused = polls[:20] + [ic.chaos_sample(_chaos_obj(paused="True"), 1310.0)] + polls[21:]
+    assert not ic.chaos_liveness_verdict(paused, T0, T1)["valid"]
+    assert not ic.chaos_liveness_verdict(polls + [{"t": 1400.0, "error": "poll failed"}], T0, T1)["valid"]
+    assert not ic.chaos_liveness_verdict([p for p in polls if p["t"] < 1500], T0, T1)["valid"]
+    assert not ic.chaos_liveness_verdict([], T0, T1)["valid"]
