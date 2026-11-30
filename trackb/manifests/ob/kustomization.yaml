@@ -52,3 +52,4 @@ patches:
   - path: patch-all-pods.yaml
     target: {kind: Deployment}
   - path: patch-per-deployment.yaml
+  - path: patch-node-probes.yaml
