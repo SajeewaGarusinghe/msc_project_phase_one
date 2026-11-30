@@ -1,0 +1,35 @@
+# Namespaces and their Pod Security Admission levels (required change 3).
+# `ob` can enforce "restricted" because istio-cni replaces the NET_ADMIN/NET_RAW istio-init.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ob
+  labels:
+    istio-injection: enabled
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+# the collector's namespace: never injected (a collector-side sidecar would make every
+# client's source address 127.0.0.6 and break connection-based association)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: observability
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    # increment 5: node-exporter needs hostNetwork/hostPID/hostPath, so this namespace enforces
+    # "privileged"; warn/audit stay "restricted" so any other pod that would not pass is reported.
+    # Prometheus's own pod keeps its restricted securityContext (helm/prometheus.yaml).
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

@@ -1,0 +1,12 @@
+{
+  "adservice": "adservice",
+  "cartservice": "cartservice",
+  "checkoutservice": "checkoutservice",
+  "currencyservice": "currencyservice",
+  "emailservice": "emailservice",
+  "frontend": "frontendservice",
+  "paymentservice": "paymentservice",
+  "productcatalogservice": "productcatalogservice",
+  "recommendationservice": "recommendationservice",
+  "shippingservice": "shippingservice"
+}

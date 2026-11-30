@@ -1,0 +1,30 @@
+# istiod 1.32.0, sidecar mode, with istio-cni.
+global:
+  platform: k3s          # see helm/istio-cni.yaml
+  # Images pinned by digest (digests.lock, post-build review fix 8). A value containing "/" is used
+  # as the full image reference by the chart and by the injection template, so tag + digest stay
+  # together. The injected istio-proxy and istio-validation containers change only when an `ob` pod
+  # is re-created after the next up.sh / 21-istio.sh; nothing was re-applied when this was added.
+  proxy_init:
+    image: docker.io/istio/proxyv2:1.32.0@sha256:b8d47c6d8d6e4b3fee7ae1e6f44339ec13091c24dc07f113a35efb0141a688d0
+  proxy:
+    image: docker.io/istio/proxyv2:1.32.0@sha256:b8d47c6d8d6e4b3fee7ae1e6f44339ec13091c24dc07f113a35efb0141a688d0
+    # PSS restricted wants a seccomp profile on every container; set it on the injected
+    # sidecar and validation containers too (the OB pods also get a pod-level RuntimeDefault)
+    seccompProfile:
+      type: RuntimeDefault
+pilot:
+  image: docker.io/istio/pilot:1.32.0@sha256:5383df363d976589a51ab438831f82e9b5303dfc42128f2fb1f493b3f6acca78
+  cni:
+    enabled: true        # inject istio-validation instead of the privileged istio-init
+meshConfig:
+  enableTracing: false          # Envoy writes no spans: the SDK is the only span writer
+  enablePrometheusMerge: false  # required change 4: no app-metrics merge into the Envoy endpoint
+  # increment 5 (G2 review change 5, K20): Envoy access log on (Istio's default is off), JSON, to
+  # the istio-proxy container's stdout. Fields: Istio's default JSON set, plus the gRPC status,
+  # the W3C traceparent (to join a log line to the SDK spans of the same request) and the
+  # upstream attempt count (retries). Exported as a separate artefact, never into logs.csv.
+  accessLogFile: /dev/stdout
+  accessLogEncoding: JSON
+  accessLogFormat: |
+    {"start_time":"%START_TIME%","route_name":"%ROUTE_NAME%","method":"%REQ(:METHOD)%","path":"%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%","protocol":"%PROTOCOL%","response_code":"%RESPONSE_CODE%","response_flags":"%RESPONSE_FLAGS%","response_code_details":"%RESPONSE_CODE_DETAILS%","connection_termination_details":"%CONNECTION_TERMINATION_DETAILS%","upstream_transport_failure_reason":"%UPSTREAM_TRANSPORT_FAILURE_REASON%","bytes_received":"%BYTES_RECEIVED%","bytes_sent":"%BYTES_SENT%","duration":"%DURATION%","upstream_service_time":"%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%","x_forwarded_for":"%REQ(X-FORWARDED-FOR)%","user_agent":"%REQ(USER-AGENT)%","request_id":"%REQ(X-REQUEST-ID)%","authority":"%REQ(:AUTHORITY)%","upstream_host":"%UPSTREAM_HOST%","upstream_cluster":"%UPSTREAM_CLUSTER_RAW%","upstream_local_address":"%UPSTREAM_LOCAL_ADDRESS%","downstream_local_address":"%DOWNSTREAM_LOCAL_ADDRESS%","downstream_remote_address":"%DOWNSTREAM_REMOTE_ADDRESS%","requested_server_name":"%REQUESTED_SERVER_NAME%","grpc_status":"%GRPC_STATUS_NUMBER%","traceparent":"%REQ(TRACEPARENT)%","upstream_request_attempt_count":"%UPSTREAM_REQUEST_ATTEMPT_COUNT%"}

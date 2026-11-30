@@ -1,0 +1,55 @@
+# Online Boutique v0.9.0 for Track B: the vendored upstream release manifest (sha256 in
+# upstream/SHA256SUMS) plus the patches below. Apply with `kubectl apply -k`.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ob
+resources:
+  - upstream/ob-v0.9.0-kubernetes-manifests.yaml
+images:
+  # the two images upstream v0.9.0 leaves floating (versions.lock), pinned by tag and digest
+  - name: redis
+    newTag: 7.2.3-alpine
+    digest: sha256:090276da2603db19b154602c374f505d94c10ea57e9749fc3e68e955284bf0fd
+  - name: busybox
+    newTag: 1.37.0
+    digest: sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+  # every OB v0.9.0 service image by digest (digests.lock, post-build review fix 8): the tag stays
+  # v0.9.0 and the digest is the one running when the digests were recorded (2026-11-29)
+  - name: gcr.io/google-samples/microservices-demo/adservice
+    newTag: v0.9.0
+    digest: sha256:7a62fd95ef19b9379fbb4f8e3523ca2aa417a4039d336ef3246dca91624c60f9
+  - name: gcr.io/google-samples/microservices-demo/cartservice
+    newTag: v0.9.0
+    digest: sha256:b0cf3662e60750e9a449fe14f5bc29f9150db0c553e52795569c477ec783974b
+  - name: gcr.io/google-samples/microservices-demo/checkoutservice
+    newTag: v0.9.0
+    digest: sha256:b660e1a48bfd95854fb769113dd453811bb8470b7b58b420efead6fad5b5df61
+  - name: gcr.io/google-samples/microservices-demo/currencyservice
+    newTag: v0.9.0
+    digest: sha256:16d16968f90aff24d4170ca7c4c0ff97303612b98c509052d5c3618f6e75937a
+  - name: gcr.io/google-samples/microservices-demo/emailservice
+    newTag: v0.9.0
+    digest: sha256:93e25b258931d3148b1de07dc147a557af08153b75c2f1184bcc505cbf20060d
+  - name: gcr.io/google-samples/microservices-demo/frontend
+    newTag: v0.9.0
+    digest: sha256:68f72fd525591c4879fb28fa9f81740ccfb7b1303e965f6dbc0ea43dbf2023fc
+  - name: gcr.io/google-samples/microservices-demo/loadgenerator
+    newTag: v0.9.0
+    digest: sha256:b8542fe077d6e21dc03ca9d37a863e29140eb1af00ebb5d645c3ec05a093e5a8
+  - name: gcr.io/google-samples/microservices-demo/paymentservice
+    newTag: v0.9.0
+    digest: sha256:ddbec6dd0efd0d34c8d8a6de3c52aad299ec6848fdd43d46cc6d6032ef1ff7c7
+  - name: gcr.io/google-samples/microservices-demo/productcatalogservice
+    newTag: v0.9.0
+    digest: sha256:1d51f9e5aa923ff9c338b1b155b39da737306c0ebc230e62ec6271f2b0cb7bef
+  - name: gcr.io/google-samples/microservices-demo/recommendationservice
+    newTag: v0.9.0
+    digest: sha256:200c10a2f26d77c98e6c6aa32ada517b91de8e75188e66cafc13f7421dd4c408
+  - name: gcr.io/google-samples/microservices-demo/shippingservice
+    newTag: v0.9.0
+    digest: sha256:c906f4bdba49226494bdf3461ab790f878e53329ba3f9e2edde95a14581268b1
+patches:
+  - path: patch-all-pods.yaml
+    target: {kind: Deployment}
+  - path: patch-per-deployment.yaml
+  - path: patch-node-probes.yaml

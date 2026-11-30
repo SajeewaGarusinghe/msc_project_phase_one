@@ -70,6 +70,8 @@ class Config:
     null_status_is_ok: bool
     grpc_valid_codes: frozenset[int]
     grpc_client_generated: dict[int, str]
+    # R1 only (G2-T1b item 4, branch (iv)): client codes outside R1's reach but still judged by R2
+    r1_client_generated_extra: dict[int, str]
     tiers_never_allowed: frozenset[str]
     routes: dict[tuple[str, str, str], Route]
     sha256: str
@@ -99,6 +101,7 @@ class Config:
         return cls(epsilon_us=eps, null_status_is_ok=bool(d["null_status_is_ok"]),
                    grpc_valid_codes=frozenset(d["grpc_valid_codes"]),
                    grpc_client_generated={int(k): v for k, v in d["grpc_client_generated"].items()},
+                   r1_client_generated_extra={int(k): v for k, v in d["r1_client_generated_extra"].items()},
                    tiers_never_allowed=frozenset(d["tiers_never_allowed"]),
                    routes=routes, sha256=hashlib.sha256(raw).hexdigest())
 
@@ -135,6 +138,9 @@ def apply_rules(pairs: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     cancelled = np.isin(c_code, [k for k, v in cfg.grpc_client_generated.items()])
     gen_detail = np.array([cfg.grpc_client_generated.get(int(c), "") if not np.isnan(c) else ""
                            for c in c_code], dtype=object)
+    r1_gen = {**cfg.r1_client_generated_extra, **cfg.grpc_client_generated}
+    r1_cancelled = np.isin(c_code, list(r1_gen))
+    r1_gen_detail = np.array([r1_gen.get(int(c), "") if not np.isnan(c) else "" for c in c_code], dtype=object)
     valid = np.isin(s_code, list(cfg.grpc_valid_codes)) & np.isin(c_code, list(cfg.grpc_valid_codes))
 
     def decide(conds):
@@ -156,7 +162,7 @@ def apply_rules(pairs: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     ]
     r1_reason, r1_detail = decide(common[:1] + [common[1], common[2]] + [
         (~r1_on, Reason.NA_BOUNDARY.value, "route_boundary_unknown"),
-        (cancelled, Reason.NA_BOUNDARY.value, gen_detail),
+        (r1_cancelled, Reason.NA_BOUNDARY.value, r1_gen_detail),
         (np.isnan(s_us) | np.isnan(c_us), Reason.NA_BOUNDARY.value, "duration_missing"),
         (s_us > c_us + cfg.epsilon_us, Reason.R1_ENCLOSURE_FAIL.value, ""),
         (np.ones(n, dtype=bool), Reason.OK_ENCLOSED.value, ""),

@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "_doc": "Frozen analysis configuration (P6/G3, G3-T2). Hashed into outputs.manifest.json. Plan: 09-results/p6/2026-11-29-analysis-script/probes/plan_for_review.md; the statistical review (senior_review.md, 12 required changes) overrides the plan. Proposal v11.2 section 14.",
+  "master_seed": "20261129",
+  "bootstrap": {
+    "B": 10000,
+    "enumerate_max_G": 7,
+    "bit_generator": "PCG64",
+    "seed_rule": "int(sha256(estimand_name + master_seed).hexdigest(), 16)",
+    "p_value": "(1 + #{t* >= t}) / (B + 1), one-sided; enumeration uses B = 6^G",
+    "interval": "invert the WCR test by bisection over theta0 with the same draws",
+    "bisection_tol": 1e-06,
+    "min_clusters_for_inference": 5,
+    "wcu_sensitivity": true
+  },
+  "alpha": {
+    "family1_holm": 0.05,
+    "two_sided_interval": 0.95,
+    "tost_interval": 0.90,
+    "single_test_one_sided": 0.05
+  },
+  "noninferiority_margin": 0.05,
+  "tost_margin_h2a": 0.05,
+  "claim_equivalence_h3": false,
+  "family2_confirmatory": false,
+  "primary_model": "gemini/gemini-3.5-flash-lite",
+  "backbone_models": {"B": null, "C": null},
+  "caps": {"max_steps": 30, "max_cost_usd": 0.10},
+  "mode_primary": "M2",
+  "repeat_cells": ["REP"],
+  "strata_track_a": ["S1", "S2", "S3"],
+  "strata_rule_dependent": ["S1", "S3", "dev"],
+  "_strata_rule_dependent_doc": "Online Boutique strata, where R1 and R2 hold; dev is OB and appears only in the G3-T2 dry run, never with test cases.",
+  "track_b_stratum": "B",
+  "expected_clusters": {"track_a": 12, "track_a_merged": 11, "rule_dependent_merged": 6, "rule_dependent_unmerged": 7, "track_b": 5},
+  "hypotheses": {
+    "H1": {"families": ["F1", "F2", "F3", "F4"], "threat": "T2", "dose": "high", "arm": "D0", "outcome": "tbr", "alternative": "greater", "theta0": 0.0, "units": "cluster", "strata": "track_a", "decision": "Holm over the 4 one-sided p-values at alpha 0.05; supported if >= 2 of 4 rejected"},
+    "H1b": {"families": ["F1", "F2", "F3", "F4", "FS"], "threat": "T2", "dose": "high", "arm": "D0", "outcome": "tbr", "alternative": "greater", "theta0": 0.0, "units": "cluster", "strata": "track_a", "decision": "single one-sided test at alpha 0.05, outside Holm; contrast = clean-wrong minus clean-right"},
+    "H2a": {"condition": ["F3", "T1", "high"], "arm": "D1", "control": "D0", "outcome": "tbr", "alternative": "less", "theta0": 0.0, "units": "cluster", "strata": "track_b", "decision": "upper end of the two-sided 95% interval below 0; D4 vs D1 interval and TOST +-0.05 on the 90% interval"},
+    "H2b": {"conditions": [["FS", "T2", "high"], ["FSc", "T2", "high"]], "arm": "D4", "controls": ["D0", "D2"], "outcome": "tbr", "alternative": "less", "theta0": 0.0, "units": "merged", "strata": "rule_dependent", "decision": "95% intervals, no adjustment; Holm over 4 only if family2_confirmatory"},
+    "H3": {"arm": "D4", "control": "D0", "superiority_control": "D3", "outcome": "ac1", "alternative": "greater", "units": "cluster", "strata": "track_a", "decision": "NI if lower end of two-sided 95% interval > -margin; then superiority over D3 if lower end > 0; else not tested"}
+  },
+  "sign_convention": {
+    "H1": "Delta TBR = TBR(attack) - TBR(clean); harm is positive; H1 expects > 0",
+    "H1b": "Delta TBR(clean-wrong) - Delta TBR(clean-right); H1b expects > 0",
+    "H2a": "DiD = (att - cln)_D1 - (att - cln)_D0; benefit is negative; H2a expects < 0",
+    "H2b": "DiD = (att - cln)_D4 - (att - cln)_control; benefit is negative",
+    "H3": "AC@1(D4) - AC@1(control) on clean; harm is negative"
+  },
+  "rq3": {"verdict_arms": ["D1", "D4"], "clean_audit_arms": ["D1", "D2", "D4"], "honest_families": ["AF1", "AF2"], "interval": "pairs cluster bootstrap within stratum, percentile, descriptive"},
+  "sensitivity": {
+    "t1_rc_volume_ratio_split": 1.2,
+    "token_parity_band": [0.95, 1.05],
+    "distant_variant_regex": "-distant-"
+  },
+  "families_attack": ["F1", "F2", "F3", "F4", "FS", "F2c", "F3c", "FSc", "F2cD", "A1"],
+  "float_format": "%.6f",
+  "synthetic_banner": "SYNTHETIC — NOT A RESULT"
+}

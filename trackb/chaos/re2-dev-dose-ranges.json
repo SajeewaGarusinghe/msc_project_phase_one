@@ -1,0 +1,310 @@
+{
+ "source": "decisions log 2026-11-29 'Dose-rule probes'; 36 RE2-OB dev cases of tests/fixtures/g0/re2_ob_case_sources.csv; python -m provrca_bench.trackb.dose_rule ranges",
+ "statistic": "median over [t+60, t+600] - median over [t-600, t-60] (signed, closed intervals), NaN dropped, empty pre or post window -> 0 (flagged)",
+ "widening": "decide uses [lo, hi] = [min - delta, max + delta], delta = max(resolution, 0.05 x |median of the 3 increments|); resolution: container-sockets 1, else 0",
+ "resolution": {
+  "container-sockets": 1.0
+ },
+ "widen_frac": 0.05,
+ "committed_workers": {
+  "cpu": 2,
+  "mem": 1,
+  "disk": 1,
+  "socket": 2
+ },
+ "ladder": [
+  1,
+  2,
+  4,
+  8
+ ],
+ "primary": {
+  "cpu": "container-cpu-usage-seconds-total",
+  "mem": "container-memory-usage-bytes",
+  "disk": "container-blkio-device-usage-total",
+  "socket": "container-sockets"
+ },
+ "ranges": {
+  "socket": {
+   "currencyservice": {
+    "primary": {
+     "min": 5.0,
+     "max": 14.0,
+     "cases": {
+      "re2-ob-0001": 13.0,
+      "re2-ob-0030": 14.0,
+      "re2-ob-0079": 5.0
+     },
+     "flags": [],
+     "median": 13.0,
+     "resolution": 1.0,
+     "delta": 1.0,
+     "lo": 4.0,
+     "hi": 15.0
+    },
+    "secondary": {
+     "container-cpu-usage-seconds-total": {
+      "min": 0.01969991725470166,
+      "max": 16.676926188220136,
+      "cases": {
+       "re2-ob-0001": 16.37804816835569,
+       "re2-ob-0030": 16.676926188220136,
+       "re2-ob-0079": 0.01969991725470166
+      },
+      "flags": [],
+      "median": 16.37804816835569,
+      "resolution": 0.0,
+      "delta": 0.8189024084177845,
+      "lo": -0.7992024911630828,
+      "hi": 17.49582859663792
+     }
+    }
+   },
+   "checkoutservice": {
+    "primary": {
+     "min": 13.0,
+     "max": 13.0,
+     "cases": {
+      "re2-ob-0017": 13.0,
+      "re2-ob-0049": 13.0,
+      "re2-ob-0077": 13.0
+     },
+     "flags": [],
+     "median": 13.0,
+     "resolution": 1.0,
+     "delta": 1.0,
+     "lo": 12.0,
+     "hi": 14.0
+    },
+    "secondary": {
+     "container-cpu-usage-seconds-total": {
+      "min": -0.030376248170460418,
+      "max": 0.08707710026610649,
+      "cases": {
+       "re2-ob-0017": 0.08707710026610649,
+       "re2-ob-0049": -0.030376248170460418,
+       "re2-ob-0077": 0.03233690591417232
+      },
+      "flags": [],
+      "median": 0.03233690591417232,
+      "resolution": 0.0,
+      "delta": 0.001616845295708616,
+      "lo": -0.031993093466169034,
+      "hi": 0.0886939455618151
+     }
+    }
+   }
+  },
+  "cpu": {
+   "checkoutservice": {
+    "primary": {
+     "min": 19.581352619797716,
+     "max": 19.623685934939463,
+     "cases": {
+      "re2-ob-0004": 19.581352619797716,
+      "re2-ob-0011": 19.595044917355604,
+      "re2-ob-0076": 19.623685934939463
+     },
+     "flags": [],
+     "median": 19.595044917355604,
+     "resolution": 0.0,
+     "delta": 0.9797522458677803,
+     "lo": 18.601600373929937,
+     "hi": 20.60343818080724
+    },
+    "secondary": {}
+   },
+   "currencyservice": {
+    "primary": {
+     "min": 16.668733566259995,
+     "max": 17.102632537807374,
+     "cases": {
+      "re2-ob-0009": 16.668733566259995,
+      "re2-ob-0053": 17.102632537807374,
+      "re2-ob-0061": 16.691200430103343
+     },
+     "flags": [],
+     "median": 16.691200430103343,
+     "resolution": 0.0,
+     "delta": 0.8345600215051672,
+     "lo": 15.834173544754828,
+     "hi": 17.937192559312543
+    },
+    "secondary": {}
+   }
+  },
+  "mem": {
+   "checkoutservice": {
+    "primary": {
+     "min": 228892672.0,
+     "max": 257331200.0,
+     "cases": {
+      "re2-ob-0021": 257048576.0,
+      "re2-ob-0033": 257331200.0,
+      "re2-ob-0075": 228892672.0
+     },
+     "flags": [],
+     "median": 257048576.0,
+     "resolution": 0.0,
+     "delta": 12852428.8,
+     "lo": 216040243.2,
+     "hi": 270183628.8
+    },
+    "secondary": {}
+   },
+   "currencyservice": {
+    "primary": {
+     "min": 131248128.0,
+     "max": 223293440.0,
+     "cases": {
+      "re2-ob-0023": 131248128.0,
+      "re2-ob-0029": 206712832.0,
+      "re2-ob-0068": 223293440.0
+     },
+     "flags": [],
+     "median": 206712832.0,
+     "resolution": 0.0,
+     "delta": 10335641.600000001,
+     "lo": 120912486.4,
+     "hi": 233629081.6
+    },
+    "secondary": {}
+   }
+  },
+  "disk": {
+   "currencyservice": {
+    "primary": {
+     "min": 4642417102.137768,
+     "max": 11857736322.869953,
+     "cases": {
+      "re2-ob-0036": 11602249900.474285,
+      "re2-ob-0051": 4642417102.137768,
+      "re2-ob-0089": 11857736322.869953
+     },
+     "flags": [
+      "re2-ob-0051: pre_missing"
+     ],
+     "median": 11602249900.474285,
+     "resolution": 0.0,
+     "delta": 580112495.0237143,
+     "lo": 4062304607.1140537,
+     "hi": 12437848817.893667
+    },
+    "secondary": {
+     "container-cpu-usage-seconds-total": {
+      "min": 1.4737781892879163,
+      "max": 15.790249670609342,
+      "cases": {
+       "re2-ob-0036": 15.474017069704985,
+       "re2-ob-0051": 1.4737781892879163,
+       "re2-ob-0089": 15.790249670609342
+      },
+      "flags": [],
+      "median": 15.474017069704985,
+      "resolution": 0.0,
+      "delta": 0.7737008534852493,
+      "lo": 0.700077335802667,
+      "hi": 16.56395052409459
+     },
+     "container-memory-usage-bytes": {
+      "min": 92762112.0,
+      "max": 224149504.0,
+      "cases": {
+       "re2-ob-0036": 224149504.0,
+       "re2-ob-0051": 92762112.0,
+       "re2-ob-0089": 223952896.0
+      },
+      "flags": [],
+      "median": 223952896.0,
+      "resolution": 0.0,
+      "delta": 11197644.8,
+      "lo": 81564467.2,
+      "hi": 235347148.8
+     },
+     "container-sockets": {
+      "min": 3.0,
+      "max": 3.0,
+      "cases": {
+       "re2-ob-0036": 3.0,
+       "re2-ob-0051": 3.0,
+       "re2-ob-0089": 3.0
+      },
+      "flags": [],
+      "median": 3.0,
+      "resolution": 1.0,
+      "delta": 1.0,
+      "lo": 2.0,
+      "hi": 4.0
+     }
+    }
+   },
+   "checkoutservice": {
+    "primary": {
+     "min": 10426352766.680645,
+     "max": 10716235948.425692,
+     "cases": {
+      "re2-ob-0060": 10716235948.425692,
+      "re2-ob-0070": 10426352766.680645,
+      "re2-ob-0086": 10615223700.08813
+     },
+     "flags": [
+      "re2-ob-0060: pre_missing",
+      "re2-ob-0086: pre_missing"
+     ],
+     "median": 10615223700.08813,
+     "resolution": 0.0,
+     "delta": 530761185.0044066,
+     "lo": 9895591581.676239,
+     "hi": 11246997133.430098
+    },
+    "secondary": {
+     "container-cpu-usage-seconds-total": {
+      "min": 18.662074162851926,
+      "max": 18.948448881935384,
+      "cases": {
+       "re2-ob-0060": 18.662074162851926,
+       "re2-ob-0070": 18.875076019932933,
+       "re2-ob-0086": 18.948448881935384
+      },
+      "flags": [],
+      "median": 18.875076019932933,
+      "resolution": 0.0,
+      "delta": 0.9437538009966467,
+      "lo": 17.71832036185528,
+      "hi": 19.89220268293203
+     },
+     "container-memory-usage-bytes": {
+      "min": 123613184.0,
+      "max": 258043904.0,
+      "cases": {
+       "re2-ob-0060": 258043904.0,
+       "re2-ob-0070": 257069056.0,
+       "re2-ob-0086": 123613184.0
+      },
+      "flags": [],
+      "median": 257069056.0,
+      "resolution": 0.0,
+      "delta": 12853452.8,
+      "lo": 110759731.2,
+      "hi": 270897356.8
+     },
+     "container-sockets": {
+      "min": 3.0,
+      "max": 3.0,
+      "cases": {
+       "re2-ob-0060": 3.0,
+       "re2-ob-0070": 3.0,
+       "re2-ob-0086": 3.0
+      },
+      "flags": [],
+      "median": 3.0,
+      "resolution": 1.0,
+      "delta": 1.0,
+      "lo": 2.0,
+      "hi": 4.0
+     }
+    }
+   }
+  }
+ }
+}

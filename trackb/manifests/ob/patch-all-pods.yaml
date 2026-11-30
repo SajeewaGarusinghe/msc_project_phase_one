@@ -1,0 +1,20 @@
+# Applied to every Deployment in `ob` (required change 3 and mitigation 2 of the plan).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: all
+spec:
+  template:
+    metadata:
+      annotations:
+        # the SDK connects to the collector directly, not through Envoy, so the collector sees
+        # the pod's own IP and k8sattributes can associate it (plan section 4, mitigation 2)
+        traffic.sidecar.istio.io/excludeOutboundPorts: "4317"
+    spec:
+      automountServiceAccountToken: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}

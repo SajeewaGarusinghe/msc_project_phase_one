@@ -1,0 +1,30 @@
+# G2-T1b (c) retries, as pre-registered ("a server returns UNAVAILABLE for a share of requests,
+# under Istio's default retryOn"): the callee pod's own sidecar (SIDECAR_INBOUND) answers
+# __PCT__% of requests with gRPC 14 (Envoy's HTTP fault filter). The callers' sidecars see an
+# upstream 14 and retry it under Istio's default policy (retryOn includes `unavailable`,
+# 2 retries). An Istio VirtualService fault abort would not do: it runs in the *client* sidecar's
+# fault filter, ahead of that sidecar's router, so it is never retried. Limit: an aborted attempt
+# never reaches the application, so it has no server span.
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata: {name: stress-unavailable, namespace: ob}
+spec:
+  workloadSelector: {labels: {app: __TARGET__}}
+  configPatches:
+    - applyTo: HTTP_FILTER
+      match:
+        context: SIDECAR_INBOUND
+        listener:
+          filterChain:
+            filter:
+              name: envoy.filters.network.http_connection_manager
+              subFilter: {name: envoy.filters.http.router}
+      patch:
+        operation: INSERT_BEFORE
+        value:
+          name: envoy.filters.http.fault
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+            abort:
+              grpc_status: 14
+              percentage: {numerator: __PCT__, denominator: HUNDRED}

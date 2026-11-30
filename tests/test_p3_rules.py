@@ -96,6 +96,26 @@ def test_cancelled_or_deadline_client_is_out_of_both_rules(cc, detail):
     assert s.verdict == "unknown"
 
 
+def test_client_code_14_is_outside_r1_only():
+    # G2-T1b item 4 (iv), 29 Nov 2026: a proxy route timeout (UT) gives the client 14 while the server
+    # runs on; R1 abstains on 14, R2 still judges it (14/14 OK_STATUS, 14 over server 0 lossy)
+    s = judged(pair(cd=10, sd=500, cc="14", sc="0"))["s"]
+    assert (s.r1_reason, s.r1_detail) == ("NA_BOUNDARY", "proxy_timeout_possible")
+    assert (s.r2_reason, s.r2_detail) == ("NA_STATUS_LOSSY", "client_generated_possible")
+    s = judged(pair(cd=1000, sd=100, cc="14", sc="14"))["s"]
+    assert s.r1_reason == "NA_BOUNDARY" and s.r2_reason == "OK_STATUS"
+    assert CFG.r1_client_generated_extra == {14: "proxy_timeout_possible"}
+    assert 14 not in CFG.grpc_client_generated        # R2's client-generated set is unchanged
+
+
+def test_table_without_the_r1_extra_field_does_not_load(tmp_path):
+    raw = json.loads(DEFAULT_CONFIG.read_text())
+    raw.pop("r1_client_generated_extra")
+    (tmp_path / "x.json").write_text(json.dumps(raw))
+    with pytest.raises(KeyError):
+        Config.load(tmp_path / "x.json")
+
+
 # --------------------------------------------------------------- P3-T1: R2
 @pytest.mark.parametrize("sc,cc,r2,detail", [
     ("13", "0", "R2_STATUS_CONFLICT", ""),                 # the F2 shape
@@ -212,6 +232,20 @@ def test_logs_get_no_log_rule_or_attr_mismatch():
     j = judge_logs(logs)
     assert list(j.reason) == ["NO_WITNESS", "ATTR_MISMATCH"]
     assert list(j.detail) == ["no_log_rule", "claim_not_sender"]
+
+
+def test_judges_pass_sender_map_to_attribution():
+    logs = pd.DataFrame({"container_name": ["frontend", "UNATTRIBUTED", "cart"],
+                         "sender": ["frontend-7d9f", "UNATTRIBUTED", "cart-x"]})
+    j = judge_logs(logs, sender_map={"frontend-7d9f": "frontend"})
+    assert list(j.reason) == ["NO_WITNESS", "ATTR_MISMATCH", "ATTR_MISMATCH"]
+    assert list(j.detail) == ["no_log_rule", "sender_unattributed", "sender_unmapped"]
+    df = pair(cd=1000, sd=10)
+    plain = judge_spans(df, CFG)
+    pods = df.assign(sender=df.sender + "-pod")
+    mapped = judge_spans(pods, CFG, sender_map={s + "-pod": s for s in df.sender})
+    assert mapped.equals(plain)
+    assert set(judge_spans(pods, CFG, sender_map={}).detail) == {"sender_unmapped"}
 
 
 def test_applicability_in_clean():

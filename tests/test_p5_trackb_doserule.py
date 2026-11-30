@@ -1,0 +1,520 @@
+"""Dose-rule statistic, RE2 ranges and decision (decisions log 2026-11-29, "Dose-rule probes"),
+plus the incident capture scripts' syntax. Offline: no cluster."""
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from provrca_bench.trackb import dose_rule as dr
+
+ROOT = Path(__file__).resolve().parents[1]
+T = 1_700_000_000
+COL = "checkoutservice_container-sockets"
+
+
+def frame(points: dict[int, float], col=COL) -> pd.DataFrame:
+    """rows only at the given offsets from T"""
+    return pd.DataFrame({"time": [T + o for o in points], col: list(points.values())})
+
+
+# ---- the statistic ----------------------------------------------------------------------------
+
+def test_window_boundaries_are_closed_at_60_and_600():
+    # pre [T-600, T-60]: -601 and -59 excluded; post [T+60, T+600]: +59 and +601 excluded
+    df = frame({-601: 1e6, -600: 1.0, -60: 3.0, -59: 1e6, 0: 1e6, 59: 1e6, 60: 10.0, 600: 20.0, 601: 1e6})
+    d = dr.increment_detail(df, T, COL)
+    assert d["pre_median"] == 2.0 and d["post_median"] == 15.0
+    assert d["pre_n"] == 2 and d["post_n"] == 2
+    assert dr.increment(df, T, COL) == 13.0
+
+
+def test_full_frame_median_difference():
+    t = np.arange(T - 720, T + 721)
+    v = np.where(t < T, 9.0, 22.0)
+    df = pd.DataFrame({"time": t, COL: v})
+    assert dr.increment(df, T, COL) == 13.0
+    assert dr.increment(df, float(T), COL) == 13.0
+
+
+def test_nan_rows_dropped():
+    df = frame({-600: 1.0, -300: float("nan"), -60: 3.0, 60: float("nan"), 100: 7.0, 600: 9.0})
+    d = dr.increment_detail(df, T, COL)
+    assert d["pre_median"] == 2.0 and d["post_median"] == 8.0 and d["increment"] == 6.0
+    assert d["pre_rows"] == 3 and d["pre_n"] == 2
+
+
+def test_missing_pre_fault_counts_as_zero():
+    df = frame({-600: float("nan"), -60: float("nan"), 60: 5.0, 600: 7.0})
+    d = dr.increment_detail(df, T, COL)
+    assert d["pre_missing"] and d["pre_median"] == 0.0 and d["increment"] == 6.0
+    # no pre rows at all (series appears with the fault)
+    d = dr.increment_detail(frame({60: 5.0, 600: 7.0}), T, COL)
+    assert d["pre_missing"] and d["increment"] == 6.0
+
+
+def test_missing_column_is_zero_for_both():
+    d = dr.increment_detail(frame({-100: 1.0, 100: 2.0}, col="other"), T, COL)
+    assert d["missing_column"] and d["increment"] == 0.0 and d["pre_median"] == 0.0 and d["post_median"] == 0.0
+
+
+def test_missing_post_is_zero_and_flagged():
+    d = dr.increment_detail(frame({-300: 4.0, 300: float("nan")}), T, COL)
+    assert d["post_missing"] and not d["pre_missing"] and d["increment"] == -4.0
+
+
+def test_increment_from_csv_reads_one_column(tmp_path):
+    p = tmp_path / "metrics.csv"
+    df = frame({-300: 2.0, 300: 5.0})
+    df["checkoutservice_container-cpu-usage-seconds-total"] = [1.0, 2.0]
+    df.to_csv(p, index=False)
+    assert dr.increment(p, T, COL) == 3.0
+    assert dr.increment(p, T, "absent_column") == 0.0
+
+
+# ---- the decision ------------------------------------------------------------------------------
+
+R = {"checkoutservice": (10.0, 20.0), "currencyservice": (100.0, 200.0)}
+
+
+def res(**by_w):
+    """res(w2=(c, u), ...) -> {2: {checkout: c, currency: u}}"""
+    return {int(k[1:]): {"checkoutservice": v[0], "currencyservice": v[1]} for k, v in by_w.items()}
+
+
+def test_decide_keeps_committed_inside_inclusive():
+    d = dr.decide(res(w2=(10.0, 200.0)), R, committed=2)
+    assert d["status"] == "final" and d["workers"] == 2 and not d["disclose"]
+
+
+def test_decide_pending_without_committed():
+    d = dr.decide({}, R, committed=2)
+    assert d["status"] == "pending" and d["next_probe"] == 2
+
+
+def test_decide_up_stops_at_first_inside():
+    d = dr.decide(res(w2=(5.0, 50.0)), R, committed=2)
+    assert d["status"] == "pending" and d["direction"] == "up" and d["next_probe"] == 4
+    d = dr.decide(res(w2=(5.0, 50.0), w4=(15.0, 150.0)), R, committed=2)
+    assert d["status"] == "final" and d["workers"] == 4 and not d["disclose"]
+    d = dr.decide(res(w2=(5.0, 50.0), w4=(8.0, 150.0)), R, committed=2)
+    assert d["status"] == "pending" and d["next_probe"] == 8
+    d = dr.decide(res(w2=(5.0, 50.0), w4=(8.0, 150.0), w8=(12.0, 190.0)), R, committed=2)
+    assert d["workers"] == 8 and not d["disclose"]
+
+
+def test_decide_up_stops_when_a_service_overshoots():
+    d = dr.decide(res(w2=(5.0, 50.0), w4=(25.0, 150.0)), R, committed=2)
+    assert d["status"] == "final" and d["workers"] == 2 and d["disclose"]
+
+
+def test_decide_up_exhausted_discloses():
+    d = dr.decide(res(w1=(1.0, 1.0), w2=(2.0, 2.0), w4=(4.0, 4.0), w8=(8.0, 8.0)), R, committed=1)
+    assert d["status"] == "final" and d["workers"] == 1 and d["disclose"] and d["direction"] == "up"
+
+
+def test_decide_down():
+    d = dr.decide(res(w2=(30.0, 300.0)), R, committed=2)
+    assert d["direction"] == "down" and d["next_probe"] == 1
+    d = dr.decide(res(w2=(30.0, 300.0), w1=(15.0, 150.0)), R, committed=2)
+    assert d["workers"] == 1 and not d["disclose"]
+    d = dr.decide(res(w2=(30.0, 300.0), w1=(25.0, 150.0)), R, committed=2)
+    assert d["workers"] == 2 and d["disclose"]
+    # committed 1 above range: nothing below it on the ladder
+    d = dr.decide(res(w1=(30.0, 300.0)), R, committed=1)
+    assert d["status"] == "final" and d["workers"] == 1 and d["disclose"]
+
+
+def test_decide_mixed_probes_every_step_and_takes_smallest():
+    d = dr.decide(res(w2=(30.0, 50.0)), R, committed=2)
+    assert d["direction"] == "both" and d["next_probe"] == 1
+    d = dr.decide(res(w2=(30.0, 50.0), w1=(15.0, 150.0)), R, committed=2)
+    assert d["status"] == "pending" and d["next_probe"] == 4
+    d = dr.decide(res(w2=(30.0, 50.0), w1=(15.0, 150.0), w4=(15.0, 150.0), w8=(1.0, 1.0)), R, committed=2)
+    assert d["workers"] == 1
+
+
+def test_decide_invalid_twice_vs_pending():
+    # R4: a service not yet probed at a step is pending; invalid twice is a done, not-inside step
+    d = dr.decide({2: {"checkoutservice": 15.0}}, R, committed=2)
+    assert d["status"] == "pending" and d["next_probe"] == 2
+    d = dr.decide({2: {"checkoutservice": 15.0}}, R, committed=2, invalid_twice={(2, "currencyservice")})
+    assert d["status"] == "needs_review" and d["positions"][2]["currencyservice"] == "invalid_twice"
+    # on a ladder step: the walk continues past it
+    r = res(w2=(5.0, 50.0))
+    d = dr.decide(r, R, committed=2, invalid_twice={(4, "checkoutservice"), (4, "currencyservice")})
+    assert d["status"] == "pending" and d["next_probe"] == 8
+    r = res(w2=(5.0, 50.0), w8=(15.0, 150.0))
+    d = dr.decide(r, R, committed=2, invalid_twice={(4, "checkoutservice"), (4, "currencyservice")})
+    assert d["status"] == "final" and d["workers"] == 8
+    # one service invalid twice at 4, the other not probed yet: still pending at 4
+    d = dr.decide(res(w2=(5.0, 50.0)), R, committed=2, invalid_twice={(4, "checkoutservice")})
+    assert d["status"] == "pending" and d["next_probe"] == 4
+    # everything invalid twice above: final, keep committed and disclose
+    inv = {(w, s) for w in (4, 8) for s in dr.SERVICES}
+    d = dr.decide(res(w2=(5.0, 50.0)), R, committed=2, invalid_twice=inv)
+    assert d["status"] == "final" and d["workers"] == 2 and d["disclose"]
+    assert not dr.inside(float("nan"), 0, 1) and dr.position(math.nan, 0, 1) == "missing"
+
+
+def test_decide_flags_need_review():
+    d = dr.decide(res(w2=(0.0, 50.0)), R, committed=2, flagged={(2, "checkoutservice"): ["post_missing"]})
+    assert d["status"] == "needs_review" and d["next_probe"] is None and d["workers"] is None
+
+
+def test_probe_permitted():
+    assert dr.probe_permitted(dr.decide({}, R, committed=2), 2)
+    assert not dr.probe_permitted(dr.decide({}, R, committed=2), 4)
+    assert not dr.probe_permitted(dr.decide(res(w2=(15.0, 150.0)), R, committed=2), 2)
+
+
+# ---- templates, probes, RE2 sources ------------------------------------------------------------
+
+@pytest.mark.parametrize("fault", ["cpu", "mem", "disk", "socket"])
+def test_committed_matches_templates(fault):
+    assert dr.template_workers(fault, (dr.TEMPLATES / f"{fault}.yaml").read_text()) == dr.COMMITTED[fault]
+
+
+def test_template_fill_and_worker_override():
+    t = (dr.TEMPLATES / "cpu.yaml").read_text()
+    out = dr.fill_template("cpu", t, "incident-cpu-x", "checkoutservice", "700s", workers=8)
+    assert "workers: 8, load: 100" in out and "__" not in out and "duration: 700s" in out
+    assert dr.template_workers("cpu", out) == 8
+    m = dr.fill_template("mem", (dr.TEMPLATES / "mem.yaml").read_text(), "n", "currencyservice", "700s", workers=4)
+    assert 'workers: 4, size: "64MB"' in m
+    assert dr.template_workers("delay", (dr.TEMPLATES / "delay.yaml").read_text()) is None
+    with pytest.raises(ValueError):
+        dr.fill_template("delay", (dr.TEMPLATES / "delay.yaml").read_text(), "n", "t", "700s", workers=2)
+    with pytest.raises(ValueError):
+        dr.fill_template("cpu", t, "n", "t", "700s", workers=0)
+
+
+def _probe_case(base: Path, ftype: str, svc: str, w: int, pre: float, post: float, fp="f1", marker=True) -> Path:
+    d = base / "dose_probe" / f"{ftype}-{svc}-w{w}" / "1"
+    d.mkdir(parents=True)
+    t = np.arange(T - 720, T + 721)
+    pd.DataFrame({"time": t, f"{svc}_{dr.PRIMARY[ftype]}": np.where(t < T, pre, post),
+                  f"{svc}_container-cpu-usage-seconds-total": 1.0}).to_csv(d / "metrics.csv", index=False)
+    (d / "inject_time.txt").write_text(str(T))
+    (d / "stress.json").write_text(json.dumps({"plan": {"fault": ftype, "target": svc, "workers": w,
+                                                         "cluster": {"fingerprint": fp}}}))
+    if marker:
+        (d / dr.MARKER).write_text(json.dumps({"raw": f"/raw/{ftype}-{svc}-w{w}", "metrics_csv_sha256": "x"}))
+    return d
+
+
+def test_evaluate_probes(tmp_path):
+    ranges = {"socket": {s: {"primary": dr.widen({"min": 5.0, "max": 25.0, "cases": {"a": 5.0, "b": 9.0, "c": 25.0}},
+                                                 "container-sockets"), "secondary": {}} for s in dr.SERVICES}}
+    c1 = _probe_case(tmp_path, "socket", "checkoutservice", 2, 10, 20)
+    c2 = _probe_case(tmp_path, "socket", "currencyservice", 2, 10, 30)
+    out = dr.evaluate("socket", [c1, c2], ranges)
+    assert out["decision"]["status"] == "final" and out["decision"]["workers"] == 2
+    assert {p["service"]: p["primary"]["increment"] for p in out["probes"]} == {"checkoutservice": 10.0,
+                                                                                "currencyservice": 20.0}
+    assert "container-cpu-usage-seconds-total" in out["probes"][0]["secondary"]
+    with pytest.raises(SystemExit):
+        dr.evaluate("cpu", [c1], ranges)
+
+
+def test_probe_identity_mismatch(tmp_path):
+    c = _probe_case(tmp_path, "socket", "checkoutservice", 2, 1, 2)
+    (c / "stress.json").write_text(json.dumps({"plan": {"fault": "socket", "target": "checkoutservice", "workers": 4}}))
+    with pytest.raises(SystemExit):
+        dr.probe_identity(c)
+
+
+def test_dev_sources_are_the_24_stress_cases_on_two_services():
+    src = dr.dev_sources()
+    assert len(src) == 36
+    stress = {k: v for k, v in src.items() if v[1] in dr.STRESS_TYPES}
+    assert len(stress) == 24
+    assert {v[0] for v in stress.values()} == set(dr.SERVICES)
+
+
+def test_committed_ranges_file_matches_dev_data():
+    rf = json.loads(dr.RANGES_FILE.read_text())
+    assert rf["committed_workers"] == dr.COMMITTED
+    for t in dr.STRESS_TYPES:
+        for s in dr.SERVICES:
+            e = rf["ranges"][t][s]["primary"]
+            assert len(e["cases"]) == 3 and e["min"] == min(e["cases"].values()) and e["max"] == max(e["cases"].values())
+            assert e["lo"] == e["min"] - e["delta"] and e["hi"] == e["max"] + e["delta"]
+            assert e["delta"] == max(dr.RESOLUTION.get(dr.PRIMARY[t], 0.0), 0.05 * abs(e["median"]))
+    assert rf["ranges"]["socket"]["checkoutservice"]["primary"]["lo"] == 12.0
+    assert rf["ranges"]["socket"]["checkoutservice"]["primary"]["hi"] == 14.0
+    cases = ROOT / "cases" / "clean"
+    if not (cases / "re2-ob-0001" / "metrics.csv").exists():
+        pytest.skip("RE2 dev cases not present")
+    assert dr.re2_ranges(cases) == rf["ranges"]
+
+
+@pytest.mark.parametrize("script", ["capture_incident.sh", "dose_probes.sh", "lib_capture.sh", "export_case.sh"])
+def test_scripts_parse(script):
+    subprocess.run(["bash", "-n", str(ROOT / "trackb" / "scripts" / script)], check=True)
+
+
+# ---- widening (entry amended the same day, before any probe) ------------------------------------
+
+def test_widen_sockets_resolution_dominates():
+    w = dr.widen({"min": 13.0, "max": 13.0, "cases": {"a": 13.0, "b": 13.0, "c": 13.0}}, "container-sockets")
+    assert w["delta"] == 1.0 and (w["lo"], w["hi"]) == (12.0, 14.0)
+    rng = {"checkoutservice": (w["lo"], w["hi"]), "currencyservice": (0.0, 100.0)}
+    for x, expect in ((12.0, "inside"), (14.0, "inside"), (11.999, "below"), (14.001, "above")):
+        assert dr.decide({2: {"checkoutservice": x, "currencyservice": 50.0}}, rng, committed=2)["positions"][2][
+            "checkoutservice"] == expect
+
+
+def test_widen_five_percent_of_median():
+    w = dr.widen({"min": 10.0, "max": 30.0, "cases": {"a": 10.0, "b": 20.0, "c": 30.0}}, "container-cpu-usage-seconds-total")
+    assert w["median"] == 20.0 and w["delta"] == pytest.approx(1.0)
+    assert (w["lo"], w["hi"]) == pytest.approx((9.0, 31.0))
+    # sockets: 5 % of the median wins when larger than the resolution
+    w = dr.widen({"min": 30.0, "max": 50.0, "cases": {"a": 30.0, "b": 40.0, "c": 50.0}}, "container-sockets")
+    assert w["delta"] == 2.0
+
+
+def test_evaluate_uses_widened_bounds(tmp_path):
+    w = dr.widen({"min": 13.0, "max": 13.0, "cases": {"a": 13.0, "b": 13.0, "c": 13.0}}, "container-sockets")
+    ranges = {"socket": {s: {"primary": dict(w), "secondary": {}} for s in dr.SERVICES}}
+    c1 = _probe_case(tmp_path, "socket", "checkoutservice", 2, 4, 18)      # +14 = hi
+    c2 = _probe_case(tmp_path, "socket", "currencyservice", 2, 4, 16)      # +12 = lo
+    d = dr.evaluate("socket", [c1, c2], ranges)["decision"]
+    assert d["status"] == "final" and d["workers"] == 2 and d["ranges"]["checkoutservice"] == [12.0, 14.0]
+
+
+# ---- target restart / OOMKill during the fault ------------------------------------------------
+
+from provrca_bench.trackb import incident_checks as ic  # noqa: E402
+
+T0, T1 = 1000.0, 1700.0
+
+
+def poll(t, cid="c1", rc=0, pod="p1", uid="u1", last=None):
+    return {"t": t, "containers": [{"pod": pod, "uid": uid, "id": cid, "restartCount": rc, "last_terminated": last}]}
+
+
+def iso(t):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def steady(**kw):
+    return [poll(t, **kw) for t in range(int(T0) - 20, int(T1) + 61, 5)]
+
+
+def test_target_steady_is_valid():
+    r = ic.target_restart_verdict(steady(), T0, T1)
+    assert r["valid"], r
+
+
+def test_target_restart_in_window_invalid():
+    s = steady()
+    s = [x if x["t"] < 1300 else poll(x["t"], cid="c2", rc=1, last={"reason": "OOMKilled", "finishedAt": iso(1298)}) for x in s]
+    r = ic.target_restart_verdict(s, T0, T1)
+    assert not r["valid"] and any("OOMKilled" in x for x in r["reasons"]) and any("restartCount 0 -> 1" in x for x in r["reasons"])
+
+
+def test_target_restart_count_only_and_pod_replaced():
+    s = [x if x["t"] < 1300 else poll(x["t"], rc=1) for x in steady()]
+    assert not ic.target_restart_verdict(s, T0, T1)["valid"]
+    s = [x if x["t"] < 1300 else poll(x["t"], pod="p2", uid="u2", cid="c9") for x in steady()]
+    r = ic.target_restart_verdict(s, T0, T1)
+    assert not r["valid"] and "pods changed" in r["reasons"][0]
+
+
+def test_target_restart_after_fault_valid_but_first_post_poll_counts():
+    # restart at 1710 (after t1), seen at the first poll after t1: valid
+    s = [x if x["t"] <= T1 else poll(x["t"], cid="c2", rc=1, last={"reason": "OOMKilled", "finishedAt": iso(1702)}) for x in steady()]
+    assert ic.target_restart_verdict(s, T0, T1)["valid"]
+    # termination at 1698 (inside), first seen after t1: invalid
+    s = [x if x["t"] <= T1 else poll(x["t"], cid="c2", rc=1, last={"reason": "OOMKilled", "finishedAt": iso(1698)}) for x in steady()]
+    assert not ic.target_restart_verdict(s, T0, T1)["valid"]
+    # change after t1 without a lastState: invalid (fail-closed)
+    s = [x if x["t"] <= T1 else poll(x["t"], cid="c2", rc=1) for x in steady()]
+    assert not ic.target_restart_verdict(s, T0, T1)["valid"]
+
+
+def test_target_oomkill_before_window_is_not_counted():
+    s = steady(rc=1, last={"reason": "OOMKilled", "finishedAt": iso(900)})
+    assert ic.target_restart_verdict(s, T0, T1)["valid"]
+    # boundaries: finishedAt exactly t0 or t1 is inside
+    for f in (T0, T1):
+        assert not ic.target_restart_verdict(steady(rc=1, last={"reason": "Error", "finishedAt": iso(f)}), T0, T1)["valid"]
+
+
+def test_target_fail_closed_on_missing_polls():
+    assert not ic.target_restart_verdict([], T0, T1)["valid"]
+    s = [x for x in steady() if x["t"] <= 1200]          # polls stop early
+    assert "no target poll near the fault end" in ic.target_restart_verdict(s, T0, T1)["reasons"]
+    s = [x for x in steady() if x["t"] >= T0 + 40]       # no baseline near the start
+    assert not ic.target_restart_verdict(s, T0, T1)["valid"]
+    s = steady() + [{"t": 1400.0, "error": "poll failed"}]
+    assert not ic.target_restart_verdict(s, T0, T1)["valid"]
+    assert not ic.target_restart_verdict([{"t": x["t"], "containers": []} for x in steady()], T0, T1)["valid"]
+
+
+def test_target_sample_from_pods_json():
+    pods = {"items": [
+        {"metadata": {"name": "checkoutservice-a", "uid": "u", "labels": {"app": "checkoutservice"}},
+         "status": {"containerStatuses": [
+             {"name": "server", "containerID": "containerd://x", "restartCount": 1,
+              "lastState": {"terminated": {"reason": "OOMKilled", "finishedAt": "2026-11-29T18:00:00Z"}}},
+             {"name": "istio-proxy", "containerID": "containerd://y", "restartCount": 0, "lastState": {}}]}},
+        {"metadata": {"name": "other", "uid": "v", "labels": {"app": "currencyservice"}}, "status": {}}]}
+    s = ic.target_sample(pods, "checkoutservice", 5.0)
+    assert s == {"t": 5.0, "containers": [{"pod": "checkoutservice-a", "uid": "u", "id": "containerd://x", "restartCount": 1,
+                                           "last_terminated": {"reason": "OOMKilled", "finishedAt": "2026-11-29T18:00:00Z"}}]}
+
+
+def test_target_cli_missing_file_invalid(tmp_path, capsys):
+    with pytest.raises(SystemExit) as e:
+        ic.main(["target", "--status", str(tmp_path / "target-status.jsonl"), "--fault", "1", "2"])
+    assert e.value.code == 1 and "not polled" in capsys.readouterr().out
+
+
+# ---- inc7 review: evaluate (markers, fingerprints, flags), probe state, exit codes, OOM, liveness --
+
+def _socket_ranges():
+    w = dr.widen({"min": 5.0, "max": 25.0, "cases": {"a": 5.0, "b": 9.0, "c": 25.0}}, "container-sockets")
+    return {"socket": {s: {"primary": dict(w), "secondary": {}} for s in dr.SERVICES}}
+
+
+def test_evaluate_ignores_incomplete_and_refuses_mixed_clusters(tmp_path):
+    c1 = _probe_case(tmp_path, "socket", "checkoutservice", 2, 10, 20)
+    c2 = _probe_case(tmp_path, "socket", "currencyservice", 2, 10, 30, marker=False)
+    out = dr.evaluate("socket", [c1, c2], _socket_ranges())
+    assert out["ignored_incomplete"] == [str(c2)] and out["decision"]["status"] == "pending"
+    c3 = _probe_case(tmp_path / "b", "socket", "currencyservice", 2, 10, 30, fp="f2")
+    with pytest.raises(SystemExit):
+        dr.evaluate("socket", [c1, c3], _socket_ranges())
+    c4 = _probe_case(tmp_path / "c", "socket", "currencyservice", 2, 10, 30, fp=None)
+    with pytest.raises(SystemExit):
+        dr.evaluate("socket", [c1, c4], _socket_ranges())
+
+
+def test_evaluate_flags_missing_column(tmp_path):
+    c1 = _probe_case(tmp_path, "socket", "checkoutservice", 2, 10, 20)
+    c2 = _probe_case(tmp_path, "socket", "currencyservice", 2, 10, 30)
+    df = pd.read_csv(c2 / "metrics.csv").drop(columns=["currencyservice_container-sockets"])
+    df.to_csv(c2 / "metrics.csv", index=False)
+    d = dr.evaluate("socket", [c1, c2], _socket_ranges())["decision"]
+    assert d["status"] == "needs_review" and d["flags"] == {"w2/currencyservice": ["missing_column"]}
+
+
+def _led(label, stage, rc, raw=None, idx=0):
+    return {"label": label, "stage": stage, "rc": rc, "raw": raw, "rerun_index": idx}
+
+
+def test_probe_state(tmp_path):
+    L = "dose_probe/socket-checkoutservice-w2"
+    case = tmp_path / "socket-checkoutservice-w2" / "1"
+    assert dr.probe_state(L, case, [])["state"] == "todo"
+    # preflight refusals are not attempts
+    assert dr.probe_state(L, case, [_led(L, "preflight", 75, "/r0")])["state"] == "todo"
+    # captured, not exported yet
+    st = dr.probe_state(L, case, [_led(L, "capture", 0, "/r1")])
+    assert st["state"] == "export_due" and st["raw"] == "/r1"
+    led = [_led(L, "capture", 0, "/r1"), _led(L, "export", 3, "/r1")]
+    st = dr.probe_state(L, case, led)
+    assert st["state"] == "rerun_due" and st["rerun_of"] == "/r1" and st["rerun_index"] == 1
+    led2 = led + [_led(L, "capture", 0, "/r2", 1), _led(L, "export", 3, "/r2", 1)]
+    assert dr.probe_state(L, case, led2)["state"] == "invalid_twice"
+    # export rc 0: complete only with the marker naming that raw (R3)
+    ok = led + [_led(L, "capture", 0, "/r2", 1), _led(L, "export", 0, "/r2", 1)]
+    assert dr.probe_state(L, case, ok)["state"] == "failed"
+    case.mkdir(parents=True)
+    (case / dr.MARKER).write_text(json.dumps({"raw": "/other"}))
+    assert dr.probe_state(L, case, ok)["state"] == "failed"
+    (case / dr.MARKER).write_text(json.dumps({"raw": "/r2"}))
+    assert dr.probe_state(L, case, ok)["state"] == "complete"
+    # a marker without a ledger rc 0 is not complete
+    assert dr.probe_state(L, case, led)["state"] == "rerun_due"
+    # a failed attempt (after INJECT) or a failed export -> failed; retry_override resets
+    bad = [_led(L, "capture", 1, "/r3")]
+    assert dr.probe_state(L, tmp_path / "none", bad)["state"] == "failed"
+    assert dr.probe_state(L, tmp_path / "none", [_led(L, "capture", 0, "/r3"), _led(L, "export", 1, "/r3")])["state"] == "failed"
+    assert dr.probe_state(L, tmp_path / "none", bad + [_led(L, "retry_override", 0)])["state"] == "todo"
+    # other labels do not interfere
+    assert dr.probe_state(L, tmp_path / "none", [_led("dose_probe/socket-currencyservice-w2", "capture", 1)])["state"] == "todo"
+
+
+def test_evaluate_with_ledger_invalid_twice(tmp_path):
+    root = tmp_path / "dose_probe"
+    c1 = _probe_case(tmp_path, "socket", "checkoutservice", 2, 10, 20)
+    L = "dose_probe/socket-currencyservice-w2"
+    led = [_led(L, "capture", 0, "/a"), _led(L, "export", 3, "/a"), _led(L, "capture", 0, "/b", 1), _led(L, "export", 3, "/b", 1)]
+    d = dr.evaluate("socket", [c1], _socket_ranges(), led, root)["decision"]
+    assert d["status"] == "needs_review" and d["invalid_twice"] == [[2, "currencyservice"]]
+    d = dr.evaluate("socket", [c1], _socket_ranges(), [], root)["decision"]
+    assert d["status"] == "pending" and d["next_probe"] == 2
+
+
+def test_template_size_hook_default_unchanged():
+    t = (dr.TEMPLATES / "mem.yaml").read_text()
+    assert dr.fill_template("mem", t, "n", "x", "700s") == dr.fill_template("mem", t, "n", "x", "700s", size=None)
+    assert 'size: "128MB"' in dr.fill_template("mem", t, "n", "x", "700s", size="128MB")
+    with pytest.raises(ValueError):
+        dr.fill_template("cpu", (dr.TEMPLATES / "cpu.yaml").read_text(), "n", "x", "700s", size="64MB")
+    with pytest.raises(ValueError):
+        dr.fill_template("mem", t, "n", "x", "700s", size="64")
+
+
+from provrca_bench.trackb import fault_check as fcm  # noqa: E402
+
+
+def test_injector_exit_code():
+    good = {"tool": "inject_stressng", "valid": True, "start_check": {"passed": True}, "invalid_reasons": [],
+            "cleanup": {"verified": True}, "epochs": {"inject_time": 1.0}}
+    assert fcm.injector_exit_code(good) == 0
+    assert fcm.injector_exit_code({**good, "valid": False, "invalid_reasons": ["validity (decision 2): up"]}) == 3
+    assert fcm.injector_exit_code({**good, "valid": False, "start_check": {"passed": False},
+                                   "invalid_reasons": ["start check failed"]}) == 1
+    assert fcm.injector_exit_code({**good, "valid": False, "cleanup": {"verified": False}}) == 1
+
+
+def test_inject_exit_code():
+    assert ic.inject_exit_code(ic.inject_verdict(100.0, 99.0, 104.0, "x"), "pass") == 0
+    assert ic.inject_exit_code(ic.inject_verdict(100.0, 99.0, 106.0, "x"), "pass") == 3     # R5: late start
+    assert ic.inject_exit_code(ic.inject_verdict(100.0, 99.0, None, "x"), "pass") == 1
+    assert ic.inject_exit_code(ic.inject_verdict(100.0, 99.0, 101.0, "x"), "fail") == 1
+
+
+def test_oom_verdict():
+    assert ic.oom_verdict([[(900.0, 0.0), (1100.0, 0.0), (1700.0, 0.0)]], T0, T1)["valid"]
+    assert not ic.oom_verdict([[(900.0, 0.0), (1200.0, 1.0)]], T0, T1)["valid"]
+    # an increase before the window (baseline) or after it does not count
+    assert ic.oom_verdict([[(800.0, 0.0), (950.0, 2.0), (1200.0, 2.0), (1750.0, 3.0)]], T0, T1)["valid"]
+    # boundary: a sample exactly at t1 counts, exactly at t0 is the baseline
+    assert not ic.oom_verdict([[(T0, 0.0), (T1, 1.0)]], T0, T1)["valid"]
+    assert ic.oom_verdict([[(T0, 4.0), (T1, 4.0)]], T0, T1)["valid"]
+    # a series appearing in the window with a count > 0
+    assert not ic.oom_verdict([[(1300.0, 1.0)]], T0, T1)["valid"]
+    # absent series: fail-closed
+    assert not ic.oom_verdict([], T0, T1)["valid"]
+
+
+def _chaos_obj(start="2026-11-29T10:00:00Z", uid="9", injected="True", paused="False"):
+    return {"kind": "StressChaos", "spec": {"stressors": {"cpu": {"workers": 2, "load": 100}}},
+            "status": {"conditions": [{"type": "AllInjected", "status": injected}, {"type": "Paused", "status": paused}],
+                       "instances": {"ob/p/server": {"startTime": start, "uid": uid}},
+                       "experiment": {"containerRecords": [{"id": "ob/p/server", "phase": "Injected"}]}}}
+
+
+def test_chaos_liveness():
+    polls = [ic.chaos_sample(_chaos_obj(), t) for t in range(1005, 1700, 15)]
+    assert ic.chaos_liveness_verdict(polls, T0, T1)["valid"]
+    lost = polls[:20] + [ic.chaos_sample(_chaos_obj(uid="10"), 1310.0)] + polls[21:]
+    assert not ic.chaos_liveness_verdict(lost, T0, T1)["valid"]
+    gone = polls[:20] + [ic.chaos_sample(_chaos_obj(start="1970-01-01T00:00:00Z"), 1310.0)] + polls[21:]
+    assert not ic.chaos_liveness_verdict(gone, T0, T1)["valid"]
+    paused = polls[:20] + [ic.chaos_sample(_chaos_obj(paused="True"), 1310.0)] + polls[21:]
+    assert not ic.chaos_liveness_verdict(paused, T0, T1)["valid"]
+    assert not ic.chaos_liveness_verdict(polls + [{"t": 1400.0, "error": "poll failed"}], T0, T1)["valid"]
+    assert not ic.chaos_liveness_verdict([p for p in polls if p["t"] < 1500], T0, T1)["valid"]
+    assert not ic.chaos_liveness_verdict([], T0, T1)["valid"]

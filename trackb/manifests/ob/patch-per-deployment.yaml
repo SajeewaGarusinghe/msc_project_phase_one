@@ -1,0 +1,250 @@
+# Per-deployment tracing environment (replaces the spike's `kubectl set env`).
+# OTEL_SERVICE_NAME uses RE2-OB's names: the frontend deployment reports as "frontendservice".
+# The container securityContext is restated (upstream v0.9.0 already sets it) so the overlay,
+# not the upstream file, is what guarantees it (required change 3).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: adservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "adservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cartservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "cartservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkoutservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "checkoutservice"}
+          # decision 4 (decisions log 2026-11-29, "Disk and socket faults"): limits = RE2-OB's
+          # majority over the 36 dev cases (provrca_bench.trackb.re2_limits; re2-dev-limits.csv);
+          # RE2 256Mi in 31 of 36 (128Mi in 5); cpu 200m in 36 = upstream. Requests stay upstream's.
+          resources:
+            limits: {cpu: 200m, memory: 256Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: currencyservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "currencyservice"}
+          # decision 4 (decisions log 2026-11-29, "Disk and socket faults"): limits = RE2-OB's
+          # majority over the 36 dev cases (provrca_bench.trackb.re2_limits; re2-dev-limits.csv);
+          # RE2 256Mi in 31 of 36 (128Mi in 5); cpu 500m in 28 of 36 (200m in 5, 400m in 3).
+          # Requests stay upstream's.
+          resources:
+            limits: {cpu: 500m, memory: 256Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: emailservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "emailservice"}
+          # decision 4 (decisions log 2026-11-29, "Disk and socket faults"): limits = RE2-OB's
+          # majority over the 36 dev cases (provrca_bench.trackb.re2_limits; re2-dev-limits.csv);
+          # RE2 256Mi in 31 of 36 (128Mi in 5); cpu 200m in 36 = upstream. Requests stay upstream's.
+          resources:
+            limits: {cpu: 200m, memory: 256Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: paymentservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "paymentservice"}
+          # increment 5: at RE2-OB's load (USERS=48) paymentservice was OOM-killed at upstream's
+          # 128Mi limit during the clean-baseline capture; raised to 256Mi (a harness fix, not a
+          # fault; NOTES.md). The request stays at upstream's 64Mi.
+          # RE2-OB dev (decision 4): 128Mi in 36 of 36, cpu 200m in 36 (= upstream). Kept at 256Mi,
+          # disclosed; its memory-fault comparability is decided as already pre-registered.
+          resources:
+            limits: {cpu: 200m, memory: 256Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: productcatalogservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "productcatalogservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: recommendationservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "recommendationservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shippingservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "shippingservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "frontendservice"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loadgenerator
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: frontend-check
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: FRONTEND_ADDR, value: "frontend-external:80"}
+      containers:
+        - name: main
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: FRONTEND_ADDR, value: "frontend-external:80"}
+            - {name: ENABLE_TRACING, value: "1"}
+            - {name: COLLECTOR_SERVICE_ADDR, value: "otel-collector.observability:4317"}
+            - {name: OTEL_SERVICE_NAME, value: "loadgenerator"}
+            # increment 5 (decisions log "Track B parity decisions" 1): raised from upstream's 10 so
+            # frontend-external serves about RE2-OB's 12.8 req/s; measured value in NOTES.md
+            - {name: USERS, value: "48"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-cart
+spec:
+  template:
+    spec:
+      containers:
+        - name: redis
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities: {drop: [ALL]}

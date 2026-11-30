@@ -1,0 +1,31 @@
+# Node.js services (currencyservice, paymentservice): gRPC liveness/readiness probes replaced by
+# tcpSocket probes on the same port (decisions log, 30 Nov 2026, "Node services' socket leak").
+# Each Go gRPC probe (kubelet >= 1.27 ProbeDialer, and Istio's copy of it) leaks one socket fd in
+# the v0.9.0 Node servers (Node 20.8, @grpc/grpc-js 1.9.12): ~12 fds/min, ~2,300 after hours and
+# OOMKills at 256Mi. Shown: 40 manual probes -> +40 fds; tracing off and no mesh both still leak;
+# tcpSocket probes -> flat at 3 for 4.5 min with spans still attributed. Cost, disclosed: these two
+# services no longer emit the probes' grpc.health.v1.Health/Check spans (~12/min each; RE2-OB has
+# them); the probe checks the port, not SERVING. Timings stay at the upstream defaults.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: currencyservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          readinessProbe: {grpc: null, tcpSocket: {port: 7000}}
+          livenessProbe: {grpc: null, tcpSocket: {port: 7000}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: paymentservice
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          readinessProbe: {grpc: null, tcpSocket: {port: 50051}}
+          livenessProbe: {grpc: null, tcpSocket: {port: 50051}}

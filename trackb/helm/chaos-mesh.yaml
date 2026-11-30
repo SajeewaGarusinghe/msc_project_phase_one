@@ -1,0 +1,23 @@
+# Chaos Mesh 2.8.8 (increment 5; plan section 6). k3s runs its own containerd, whose socket is
+# not at the default path: chaos-daemon must talk to /run/k3s/containerd/containerd.sock.
+# Inside a k3d node container that is where k3s puts it (checked on the worker).
+# Images pinned by digest (digests.lock, post-build review fix 8). The chart builds
+# <registry>/<repository>:<tag>, so the tag value carries "@sha256:..." (giving repo:tag@digest).
+# Takes effect on the next up.sh / 26-chaos-mesh.sh; nothing was re-applied when this was added.
+chaosDaemon:
+  image:
+    tag: v2.8.8@sha256:adbc4fb417ff425a449e904de582acaf72a7add0b465ee1e0545f9be94564443
+  runtime: containerd
+  socketPath: /run/k3s/containerd/containerd.sock
+dashboard:
+  create: false          # no UI: experiments are applied as manifests by the operator scripts
+controllerManager:
+  replicaCount: 1
+  image:
+    tag: v2.8.8@sha256:8d0cbda45236a51f8c1b572dd9abce990a086f3267ecd767a55b93ea57eb1595
+  # Only namespace `ob` may be targeted (Online Boutique); everything else is off limits.
+  enableFilterNamespace: true
+dnsServer:
+  # chart default create: true (it runs); its image pinned like the others
+  image:
+    tag: v0.2.8@sha256:38bfdf5e37749a097873d226351013c34ba74174a8ddcfbe2871ec952af2d7b3

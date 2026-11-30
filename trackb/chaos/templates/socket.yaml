@@ -1,0 +1,12 @@
+# Increment 5 chaos template; scripts/smoke_chaos.sh fills __NAME__, __TARGET__ (app label), __DURATION__.
+# StressChaos runs stress-ng through chaos-daemon inside the target container's cgroup (plan
+# section 6), so cAdvisor attributes the load to the target's `server` container.
+apiVersion: chaos-mesh.org/v1alpha1
+kind: StressChaos
+metadata: {name: __NAME__, namespace: ob}
+spec:
+  mode: all
+  selector: {namespaces: [ob], labelSelectors: {app: __TARGET__}}
+  containerNames: [server]
+  duration: __DURATION__
+  stressngStressors: "--sock 2"
