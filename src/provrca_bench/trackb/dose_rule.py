@@ -14,16 +14,28 @@ design, fixed before any probe", operationalising decision 6 of "Disk and socket
   resolution, 5 % of the median of the 3 increments) (resolution: sockets 1; cpu, memory, blkio 0).
   The decision uses the widened bounds (``lo``, ``hi``). Only the 36 dev cases of
   ``tests/fixtures/g0/re2_ob_case_sources.csv`` are opened.
-* **Decision** per type (``decide``): keep the committed worker count if the Track B increment lies
-  inside RE2's range (inclusive) on both services; otherwise probe the ladder 1, 2, 4, 8 upwards or
-  downwards from the committed dose and take the smallest worker count inside on both; if none, keep
-  the committed dose and disclose. Secondary metrics are reported, never tuned.
+* **Decision** per type (``decide``): keep the committed step if the Track B increment lies inside
+  RE2's range (inclusive) on both services; otherwise walk the type's ladder upwards or downwards
+  from the committed step and take the smallest step inside on both; if none, keep the committed
+  step and disclose. Secondary metrics are reported, never tuned.
+* **The step** is the stressor's **worker count** for cpu, disk and socket (ladder 1, 2, 4, 8) and
+  the memory **size in bytes** for mem (ladder 64MB, 128MB, 192MB, 212MB at workers 1), amended
+  before any mem probe on 2026-12-04 after memStress's ``size`` was measured to be the total split
+  across workers, which leaves the worker ladder unable to reach either RE2 range. A step's label is
+  ``w<N>`` or ``s<SIZE>``; ``format_step``/``parse_step`` are a bijection (no ``64000KB`` for
+  ``64MB``) because the ledger and ``probe_state`` are label-keyed. **The ladder is a closed set:**
+  ``DOSE_PROBE_OVERRIDE`` lets an operator take a step out of order, never a dose off the ladder,
+  and ``decide`` iterates the ladder rather than the results, so an off-ladder probe can never be
+  returned as the decision.
 
   python -m provrca_bench.trackb.dose_rule ranges [--cases cases/clean] [--json OUT]
       RE2 dev ranges table (primary + secondary metrics); --json writes the committed ranges file
   python -m provrca_bench.trackb.dose_rule decide --type T [--ranges JSON | --cases DIR] CASE_DIR...
-      each CASE_DIR a probe export (.../dose_probe/<type>-<service>-w<N>/1); prints the increments
+      each CASE_DIR a probe export (.../dose_probe/<type>-<service>-<step>/1); prints the increments
       and the decision as JSON. Exit 0 always (a pending or disclosed decision is not an error).
+  python -m provrca_bench.trackb.dose_rule step --type T (--format | --parse | --check | --committed
+      | --ladder | --kind | --label-of SVC STEP | --glob)
+      the one place a step label, glob or ladder is spelled; the shell scripts go through it.
 """
 from __future__ import annotations
 
@@ -52,7 +64,99 @@ SECONDARY = {"cpu": (), "mem": (),
              "disk": ("container-cpu-usage-seconds-total", "container-memory-usage-bytes", "container-sockets"),
              "socket": ("container-cpu-usage-seconds-total",)}
 RANGES_FILE = Path(__file__).resolve().parents[3] / "trackb" / "chaos" / "re2-dev-dose-ranges.json"
-_PROBE_DIR = re.compile(r"(?P<type>cpu|mem|disk|socket)-(?P<service>[a-z]+)-w(?P<workers>\d+)$")
+
+# ---- the ladder step per type ------------------------------------------------------------------
+# cpu, disk and socket step on the stressor's worker count. mem steps on the memory *size*, because
+# memStress's `size` is the total split across workers, so the worker ladder moves the container
+# increment by only ~2.6 MB a step and cannot reach either RE2 range (measured 4 Dec 2026,
+# 09-results/p5/2026-12-04-dose-probes/memstress-semantics/; decisions log 4 Dec, which fixes the
+# size ladder below before any mem probe). A mem step is held as an integer number of BYTES: every
+# comparison in `decide` is numeric and order-based, so the walk is unchanged, while the "64MB"
+# string would sort lexicographically ("128MB" < "64MB") and break "the smallest step inside".
+# Chaos Mesh parses sizes with go-humanize, so 64MB is 64,000,000 B, not 67,108,864.
+STEP_KIND = {"cpu": "workers", "disk": "workers", "socket": "workers", "mem": "size"}
+LADDERS = {"cpu": LADDER, "disk": LADDER, "socket": LADDER,
+           "mem": (64_000_000, 128_000_000, 192_000_000, 212_000_000)}
+#: the committed step per type: the worker count for cpu/disk/socket, the size in bytes for mem.
+#: COMMITTED keeps its old meaning (the committed *worker count* of every type, mem included: its
+#: worker count stays 1) so that `template_workers` can still be checked against it for all four.
+COMMITTED_STEP = {"cpu": 2, "disk": 1, "socket": 2, "mem": 64_000_000}
+_SIZE_UNITS = {"KB": 10 ** 3, "MB": 10 ** 6, "GB": 10 ** 9}
+_SIZE_RE = re.compile(r"^(?P<n>[1-9]\d*)(?P<u>KB|MB|GB)$")
+
+
+def format_step(ftype: str, step: int) -> str:
+    """the canonical label form of a step: "w2" for a worker count, "s64MB" for a mem size.
+
+    For mem the size is rendered in the largest unit that divides it exactly, so the label and the
+    byte value are a bijection: 64_000_000 -> "s64MB" and never "s64000KB" (`parse_step` refuses
+    non-canonical spellings, which would otherwise be two labels for one step, and the ledger and
+    `probe_state` are label-keyed)."""
+    if STEP_KIND[ftype] == "workers":
+        if int(step) < 1:
+            raise ValueError(f"{ftype}: a worker step must be >= 1, got {step!r}")
+        return f"w{int(step)}"
+    return "s" + format_size(step)
+
+
+def format_size(step: int) -> str:
+    """bytes -> the canonical go-humanize string ("64MB"); exact division only"""
+    step = int(step)
+    if step <= 0:
+        raise ValueError(f"a size step must be > 0, got {step!r}")
+    for unit in ("GB", "MB", "KB"):
+        if step % _SIZE_UNITS[unit] == 0:
+            return f"{step // _SIZE_UNITS[unit]}{unit}"
+    raise ValueError(f"size {step} B is not a whole number of KB: no canonical label")
+
+
+def parse_step(ftype: str, text: str) -> int:
+    """the inverse of `format_step`, refusing the other type's form and any non-canonical spelling"""
+    kind = STEP_KIND[ftype]
+    if kind == "workers":
+        if not re.fullmatch(r"w[1-9]\d*", text):
+            raise ValueError(f"{ftype} takes a worker step like 'w2', got {text!r}")
+        return int(text[1:])
+    if not text.startswith("s"):
+        raise ValueError(f"{ftype} takes a size step like 's64MB', got {text!r}")
+    return parse_size(text[1:])
+
+
+def parse_size(text: str) -> int:
+    """the canonical go-humanize string -> bytes; refuses MiB, lower case and non-canonical units"""
+    m = _SIZE_RE.match(text)
+    if not m:
+        raise ValueError(f"size {text!r}: expected a canonical go-humanize size such as 64MB "
+                         f"(not MiB, not lower case, no leading zero)")
+    n = int(m["n"]) * _SIZE_UNITS[m["u"]]
+    if format_size(n) != text:
+        raise ValueError(f"size {text!r} is not canonical for {n} B (expected {format_size(n)!r}): "
+                         f"two labels for one step would split the ledger")
+    return n
+
+
+def on_ladder(ftype: str, step: int) -> bool:
+    """the ladder is a closed set: the pre-registered rule admits no dose outside it (decisions log
+    4 Dec). A4's DOSE_PROBE_OVERRIDE lets an operator take a step out of ORDER, never off the ladder."""
+    return int(step) in LADDERS[ftype]
+
+
+_PROBE_DIR = re.compile(r"(?P<type>cpu|mem|disk|socket)-(?P<service>[a-z]+)-"
+                        r"(?:w(?P<workers>\d+)|s(?P<size>[1-9]\d*(?:KB|MB|GB)))$")
+
+
+def probe_step(m) -> int:
+    """the step of a matched probe label, refusing the wrong form for the type (fail closed: a stale
+    mem `-w1` label from before the 4 Dec amendment must not be read as a size, nor skipped)"""
+    ftype = m["type"]
+    if STEP_KIND[ftype] == "workers":
+        if m["workers"] is None:
+            raise ValueError(f"{ftype} probe label uses a size step, but {ftype} steps on workers")
+        return int(m["workers"])
+    if m["size"] is None:
+        raise ValueError(f"mem probe label uses a worker step (-w{m['workers']}), but since the "
+                         f"4 Dec amendment mem steps on size (-s64MB)")
+    return parse_size(m["size"])
 
 
 # ---- the statistic ----------------------------------------------------------------------------
@@ -191,7 +295,17 @@ def position(x: float | None, lo: float, hi: float) -> str:
 
 
 def decide(results: dict[int, dict[str, float | None]], ranges: dict[str, tuple[float, float]],
-           committed: int, ladder=LADDER, invalid_twice=frozenset(), flagged: dict | None = None) -> dict:
+           committed: int, ladder=LADDER, invalid_twice=frozenset(), flagged: dict | None = None,
+           step_kind: str = "workers", ftype: str | None = None) -> dict:
+    """the pre-registered decision, with `step`/`step_label` added to every return (see
+    `_decide_core` for the rule itself and `_with_step` for the added keys)."""
+    d = _decide_core(results, ranges, committed, ladder, invalid_twice, flagged, step_kind, ftype)
+    return _with_step({**d, "_ftype": ftype})
+
+
+def _decide_core(results: dict[int, dict[str, float | None]], ranges: dict[str, tuple[float, float]],
+                 committed: int, ladder=LADDER, invalid_twice=frozenset(), flagged: dict | None = None,
+                 step_kind: str = "workers", ftype: str | None = None) -> dict:
     """Apply the per-type decision to the probes made so far.
 
     results: {workers: {service: increment}} of the complete probes; invalid_twice: {(workers,
@@ -213,6 +327,8 @@ def decide(results: dict[int, dict[str, float | None]], ranges: dict[str, tuple[
     svcs = sorted(ranges)
     inv = {(int(w), s) for w, s in invalid_twice}
     steps_seen = sorted(set(results) | {w for w, _ in inv})
+    noun = "worker count" if step_kind == "workers" else "size"
+    lab = (lambda w: format_step(ftype, w)) if ftype else (lambda w: f"w{w}")
 
     def pos_of(w, s):
         if (w, s) in inv:
@@ -224,10 +340,12 @@ def decide(results: dict[int, dict[str, float | None]], ranges: dict[str, tuple[
     done = lambda w: all(pos_of(w, s) != "not_probed" for s in svcs)          # noqa: E731
     ok = lambda w: all(pos_of(w, s) == "inside" for s in svcs)                # noqa: E731
     base = {"committed": committed, "positions": pos, "ranges": {s: list(ranges[s]) for s in svcs},
-            "invalid_twice": sorted([w, s] for w, s in inv)}
+            "invalid_twice": sorted([w, s] for w, s in inv),
+            "step_kind": step_kind, "committed_label": lab(committed),
+            "ladder": list(ladder), "ladder_labels": [lab(w) for w in ladder]}
     if flagged:
         return {**base, "status": "needs_review", "workers": None, "next_probe": None, "direction": None,
-                "disclose": False, "flags": {f"w{w}/{s}": v for (w, s), v in sorted(flagged.items())},
+                "disclose": False, "flags": {f"{lab(w)}/{s}": v for (w, s), v in sorted(flagged.items())},
                 "rule": "a probe's primary column is missing or its post window empty: no walking, review"}
     if not done(committed):
         return {**base, "status": "pending", "workers": None, "next_probe": committed, "direction": None,
@@ -258,14 +376,31 @@ def decide(results: dict[int, dict[str, float | None]], ranges: dict[str, tuple[
     if inside_steps:
         w = inside_steps[0]
         return {**base, "status": "final", "workers": w, "next_probe": None, "direction": direction,
-                "disclose": False, "rule": "smallest ladder worker count inside RE2's range on both services"}
+                "disclose": False, "rule": f"smallest ladder {noun} inside RE2's range on both services"}
     return {**base, "status": "final", "workers": committed, "next_probe": None, "direction": direction,
             "disclose": True, "rule": "no ladder step inside on both services: keep the committed dose and disclose"}
 
 
-def probe_permitted(decision: dict, workers: int) -> bool:
-    """inc7 review A4: a probe at `workers` is on-rule only as the decision's next step"""
-    return decision.get("status") == "pending" and decision.get("next_probe") == workers
+def _with_step(d: dict) -> dict:
+    """every `decide` return carries `step` and `step_label` beside `workers`; `workers` stays
+    populated only for worker-stepped types, so cpu/disk/socket output is byte-identical to before
+    and a mem decision never reports a size under the name "workers"."""
+    kind, ftype = d.get("step_kind", "workers"), d.get("_ftype")
+    lab = (lambda w: format_step(ftype, w)) if ftype else (lambda w: f"w{w}")
+    out = dict(d)
+    out.pop("_ftype", None)
+    step = d.get("workers")
+    out["step"] = step
+    out["step_label"] = lab(step) if step is not None else None
+    out["next_probe_label"] = lab(d["next_probe"]) if d.get("next_probe") is not None else None
+    if kind != "workers":
+        out["workers"] = None           # a size is never reported under the name "workers"
+    return out
+
+
+def probe_permitted(decision: dict, step: int) -> bool:
+    """inc7 review A4: a probe at `step` is on-rule only as the decision's next step"""
+    return decision.get("status") == "pending" and decision.get("next_probe") == step
 
 
 # ---- probe bookkeeping (dose_probes.sh; inc7 review R3, R4, A3) -----------------------------------
@@ -273,8 +408,10 @@ def probe_permitted(decision: dict, workers: int) -> bool:
 MARKER = ".export_complete"
 
 
-def label_of(ftype: str, service: str, workers: int) -> str:
-    return f"dose_probe/{ftype}-{service}-w{workers}"
+def label_of(ftype: str, service: str, step: int) -> str:
+    """the one place a probe label is spelled. dose_probes.sh goes through the `step` CLI rather
+    than spelling labels itself, so the shell and the module cannot drift apart."""
+    return f"dose_probe/{ftype}-{service}-{format_step(ftype, step)}"
 
 
 def read_ledger(path) -> list[dict]:
@@ -324,32 +461,66 @@ def probe_state(label: str, case_dir: Path, ledger: list[dict]) -> dict:
 def ledger_invalid_twice(ftype: str, ledger: list[dict], probe_root: Path) -> set[tuple[int, str]]:
     out = set()
     for lab in {e.get("label") for e in ledger if e.get("label")}:
-        m = _PROBE_DIR.search(lab.split("/")[-1])
-        if not m or m["type"] != ftype:
+        tail = lab.split("/")[-1]
+        m = _PROBE_DIR.search(tail)
+        if not m:
+            # a label this type could own but whose step form is wrong (e.g. a stale mem `-w1` from
+            # before the 4 Dec amendment) must not be skipped in silence: it would drop an
+            # invalid-twice record and let the walk continue as if the step had never been tried.
+            if tail.startswith(f"{ftype}-"):
+                raise SystemExit(f"ledger label {lab!r} looks like a {ftype} probe but its step form "
+                                 f"is not {STEP_KIND[ftype]}: refusing rather than ignoring it")
             continue
-        case = Path(probe_root) / lab.split("/")[-1] / "1"
+        if m["type"] != ftype:
+            continue
+        try:                       # the step form is checked before the state, so a stale label is
+            step = probe_step(m)   # refused even when it has not yet reached invalid_twice
+        except ValueError as e:
+            raise SystemExit(f"ledger label {lab!r}: {e}") from None
+        case = Path(probe_root) / tail / "1"
         if probe_state(lab, case, ledger)["state"] == "invalid_twice":
-            out.add((int(m["workers"]), m["service"]))
+            out.add((step, m["service"]))
     return out
 
 
 # ---- probes -----------------------------------------------------------------------------------
 
+def plan_step(ftype: str, plan: dict) -> int:
+    """the step a capture actually applied, from stress.json's plan. Fails closed when a mem capture
+    carries no size: any capture made before the 4 Dec amendment, or any hand run without --size,
+    must be refused rather than read as the committed dose."""
+    if STEP_KIND[ftype] == "workers":
+        return int(plan["workers"])
+    if plan.get("size_bytes") is not None:
+        n = int(plan["size_bytes"])
+        if plan.get("size") and parse_size(plan["size"]) != n:
+            raise SystemExit(f"stress.json disagrees with itself: size {plan['size']!r} is not "
+                             f"{n} B")
+        return n
+    size = plan.get("size")
+    if size in (None, ""):
+        raise SystemExit("a mem probe whose stress.json plan has no `size`: since the 4 Dec "
+                         "amendment the mem step IS the size, so this capture cannot be placed on "
+                         "the ladder (re-run it with --size)")
+    return parse_size(size)
+
+
 def probe_identity(case_dir: Path) -> tuple[str, str, int]:
-    """(type, service, workers) of a probe export, from stress.json's plan, cross-checked with the
-    path label (.../dose_probe/<type>-<service>-w<N>/<run>)"""
+    """(type, service, step) of a probe export, from stress.json's plan, cross-checked with the path
+    label (.../dose_probe/<type>-<service>-<step>/<run>; step "w<N>" for cpu/disk/socket, "s<SIZE>"
+    for mem). The step is the worker count for cpu/disk/socket and the size in bytes for mem."""
     case_dir = Path(case_dir)
     m = _PROBE_DIR.search(case_dir.parent.name) or _PROBE_DIR.search(case_dir.name)
-    path_id = (m["type"], m["service"], int(m["workers"])) if m else None
+    path_id = (m["type"], m["service"], probe_step(m)) if m else None
     sj = case_dir / "stress.json"
     if sj.exists():
         p = json.loads(sj.read_text())["plan"]
-        ident = (p["fault"], p["target"], int(p["workers"]))
+        ident = (p["fault"], p["target"], plan_step(p["fault"], p))
         if path_id and path_id != ident:
             raise SystemExit(f"{case_dir}: path says {path_id}, stress.json says {ident}")
         return ident
     if not path_id:
-        raise SystemExit(f"{case_dir}: no stress.json and no <type>-<service>-w<N> label in the path")
+        raise SystemExit(f"{case_dir}: no stress.json and no <type>-<service>-<step> label in the path")
     return path_id
 
 
@@ -385,20 +556,26 @@ def evaluate(ftype: str, case_dirs: list[Path], ranges_all: dict, ledger: list[d
             raise SystemExit(f"{d}: a {t} probe, not {ftype}")
         inc = case_increments(d, svc, ftype)
         if svc in results.setdefault(w, {}):
-            raise SystemExit(f"two probes for ({ftype}, {svc}, w{w}): one probe per (type, service, dose)")
+            raise SystemExit(f"two probes for ({ftype}, {svc}, {format_step(ftype, w)}): "
+                             f"one probe per (type, service, dose)")
         results[w][svc] = inc["primary"]["increment"]
         fl = probe_flags(inc)
         if fl:
             flagged[(w, svc)] = fl
         fps[str(d)] = cluster_fingerprint(d)
-        probes.append({"service": svc, "workers": w, "flags": fl, "cluster_fingerprint": fps[str(d)], **inc})
+        probes.append({"service": svc, "step": w, "step_label": format_step(ftype, w),
+                       "workers": w if STEP_KIND[ftype] == "workers" else None,
+                       "flags": fl, "cluster_fingerprint": fps[str(d)], **inc})
     results = {w: v for w, v in results.items() if v}
     if fps and (None in fps.values() or len(set(fps.values())) > 1):
         raise SystemExit(f"probes from different or unrecorded cluster states (A7): {fps}")
     inv = ledger_invalid_twice(ftype, ledger or [], probe_root) if ledger and probe_root else set()
-    return {"type": ftype, "primary_metric": PRIMARY[ftype], "probes": probes, "ignored_incomplete": ignored,
+    return {"type": ftype, "primary_metric": PRIMARY[ftype], "step_kind": STEP_KIND[ftype],
+            "probes": probes, "ignored_incomplete": ignored,
             "re2_secondary": {s: ranges_all[ftype][s]["secondary"] for s in SERVICES},
-            "decision": decide(results, rng, COMMITTED[ftype], invalid_twice=inv, flagged=flagged)}
+            "decision": decide(results, rng, COMMITTED_STEP[ftype], ladder=LADDERS[ftype],
+                               invalid_twice=inv, flagged=flagged,
+                               step_kind=STEP_KIND[ftype], ftype=ftype)}
 
 
 # ---- chaos templates (capture_incident.sh) ------------------------------------------------------
@@ -406,6 +583,18 @@ def evaluate(ftype: str, case_dirs: list[Path], ranges_all: dict, ledger: list[d
 TEMPLATES = Path(__file__).resolve().parents[3] / "trackb" / "chaos" / "templates"
 _STRESSORS_KEY = {"cpu": "cpu", "mem": "memory"}
 _STRESSNG_OPT = {"disk": "--hdd", "socket": "--sock"}
+
+
+def template_size(fault: str, text: str) -> int | None:
+    """the committed memory size in a template, in bytes; None for every type but mem. Pins the
+    committed mem dose to the YAML the way `template_workers` pins the committed worker count: since
+    the 4 Dec amendment the mem dose is TWO numbers (workers 1 and size 64MB) and both must match."""
+    if fault != "mem":
+        return None
+    m = re.findall(r'memory:\s*\{[^}]*size:\s*"([^"]+)"', text)
+    if len(m) != 1:
+        raise ValueError(f"mem template: expected one size, found {m!r}")
+    return parse_size(m[0])
 
 
 def template_workers(fault: str, text: str) -> int | None:
@@ -500,7 +689,51 @@ def main(argv=None):
     a3.add_argument("--size")
     a4 = sub.add_parser("committed", help="print the committed worker count of a fault's template ('null' for delay/loss)")
     a4.add_argument("--fault", required=True, choices=("cpu", "mem", "disk", "socket", "delay", "loss"))
+    a6 = sub.add_parser("step", help="the ladder step of a type: format, parse, label and ladder "
+                                     "(dose_probes.sh and capture_incident.sh go through this, so "
+                                     "the shell never spells a label or a ladder itself)")
+    a6.add_argument("--type", required=True, choices=STRESS_TYPES)
+    a6.add_argument("--format", help="a step (worker count, or bytes for mem) -> its label, e.g. s64MB")
+    a6.add_argument("--parse", help="a step label (w2, s64MB) -> the step")
+    a6.add_argument("--parse-size", help="a size string (64MB) -> bytes; mem only")
+    a6.add_argument("--check", help="exit 0 if the step is on the type's ladder, 2 if not")
+    a6.add_argument("--committed", action="store_true", help="the committed step")
+    a6.add_argument("--ladder", action="store_true", help="the type's ladder, one step per line")
+    a6.add_argument("--kind", action="store_true", help="'workers' or 'size'")
+    a6.add_argument("--label-of", nargs=2, metavar=("SERVICE", "STEP"), help="the full probe label")
+    a6.add_argument("--glob", action="store_true", help="the shell glob matching this type's probe dirs")
     a = ap.parse_args(argv)
+    if a.cmd == "step":
+        t = a.type
+        if a.kind:
+            print(STEP_KIND[t]); return
+        if a.committed:
+            print(COMMITTED_STEP[t]); return
+        if a.ladder:
+            print("\n".join(str(x) for x in LADDERS[t])); return
+        if a.glob:
+            print(f"{t}-*-" + ("w*" if STEP_KIND[t] == "workers" else "s*")); return
+        if a.parse_size is not None:
+            if STEP_KIND[t] != "size":
+                raise SystemExit(f"--parse-size: {t} steps on {STEP_KIND[t]}, not size")
+            print(parse_size(a.parse_size)); return
+        if a.parse is not None:
+            print(parse_step(t, a.parse)); return
+        if a.check is not None:
+            step = parse_size(a.check) if (STEP_KIND[t] == "size" and not a.check.isdigit()) else int(a.check)
+            if not on_ladder(t, step):
+                raise SystemExit(f"{a.check} is not on the {t} ladder "
+                                 f"{[format_step(t, x) for x in LADDERS[t]]}: the pre-registered rule "
+                                 f"admits no dose outside it (decisions log 4 Dec)")
+            print(step); return
+        if a.label_of:
+            svc, step = a.label_of
+            step = parse_size(step) if (STEP_KIND[t] == "size" and not step.isdigit()) else int(step)
+            print(label_of(t, svc, step)); return
+        if a.format is not None:
+            print(format_step(t, int(a.format))); return
+        raise SystemExit("step: give one of --format, --parse, --parse-size, --check, --committed, "
+                         "--ladder, --kind, --label-of, --glob")
     if a.cmd == "template":
         print(fill_template(a.fault, (TEMPLATES / f"{a.fault}.yaml").read_text(), a.name, a.target, a.duration,
                             a.workers, a.size), end="")
@@ -520,6 +753,10 @@ def main(argv=None):
                                "0.05 x |median of the 3 increments|); resolution: container-sockets 1, else 0",
                    "resolution": RESOLUTION, "widen_frac": WIDEN_FRAC,
                    "committed_workers": COMMITTED, "ladder": list(LADDER), "primary": PRIMARY,
+                   # added 4 Dec with the mem size ladder (decisions log): the step each type walks.
+                   # `committed_workers` and `ladder` keep their old meaning and values.
+                   "step_kind": STEP_KIND, "committed_step": COMMITTED_STEP,
+                   "ladders": {t: list(LADDERS[t]) for t in STRESS_TYPES},
                    "ranges": r}
             Path(a.json).write_text(json.dumps(doc, indent=1) + "\n")
         return

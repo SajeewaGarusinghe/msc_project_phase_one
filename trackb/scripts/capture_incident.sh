@@ -8,9 +8,11 @@
 # log/trace export. window.json declares the fault (FAULT_TYPE / FAULT_TARGET / FAULT_DURATION), so
 # export_case.sh takes inject_time from the fault check and applies the validity rules.
 #   cpu, mem      StressChaos from chaos/templates/FAULT.yaml; --workers N replaces only the
-#                 stressor's worker count (the dose ladder), every other parameter as committed;
-#                 --size S (mem only) replaces the memory size: unused unless an amendment says so
-#                 (inc7 review R6: Chaos Mesh documents size as the total, not per worker)
+#                 stressor's worker count (the cpu dose ladder), every other parameter as committed;
+#                 --size S (mem only) replaces the memory size -- since the 2026-12-04 amendment
+#                 (inc7 review R6, measured twice: memStress `size` is the TOTAL split across
+#                 workers, not per worker) mem steps on size, not workers, and S must be on the
+#                 mem ladder: an off-ladder size is refused here, override or not.
 #   delay, loss   NetworkChaos from the template; no workers
 #     applied at INJECT (issue time recorded), the fault process checked (chaos_process_check:
 #     fault_check.py, `issued` passed), deleted at its start + FAULT_S (at once if the check
@@ -59,6 +61,10 @@ fi
 if [ -n "$SIZE" ]; then
   [ "$FAULT" = mem ] || { echo "--size: mem only" >&2; exit 2; }
   [[ "$SIZE" =~ ^[1-9][0-9]*(KB|MB|GB)$ ]] || { echo "--size: e.g. 64MB" >&2; exit 2; }
+  # the only pre-registered reason --size exists is the mem dose ladder, and that ladder is a closed
+  # set (decisions log 4 Dec). Checking the form but not the ladder left a hand-run route to an
+  # off-ladder dose that `decision()` would then pick up (size-ladder review, change 7).
+  "$PY" -m provrca_bench.trackb.dose_rule step --type mem --check "$SIZE" >/dev/null || exit 2
 fi
 [[ "$LABEL" =~ ^[A-Za-z0-9._/-]*$ ]] || { echo "--label: only [A-Za-z0-9._/-]" >&2; exit 2; }
 need_cluster
@@ -68,13 +74,25 @@ case $FAULT in delay|loss) need_netchaos ;; esac
 PRE=720; POST=720; FAULT_S=700
 export FAULT_TYPE=$FAULT FAULT_TARGET=$TARGET FAULT_DURATION=$FAULT_S
 STRESS_KIND=""
-WINDOW_NOTE="incident-format capture: $FAULT on $TARGET${WORKERS:+ (workers $WORKERS)} for ${FAULT_S}s from the fault-process start${LABEL:+; label $LABEL}; see stress.json"
+WINDOW_NOTE="incident-format capture: $FAULT on $TARGET${WORKERS:+ (workers $WORKERS)}${SIZE:+ (size $SIZE)} for ${FAULT_S}s from the fault-process start${LABEL:+; label $LABEL}; see stress.json"
 RAW=${INCIDENT_RAW:-$OUT/capture-$(date -u +%Y%m%dT%H%M%SZ)${LABEL:+-$(echo "$LABEL" | tr '/' '_')}}
 MAIN_PID=$$
 CHAOS_POLL_S=15
 TEMPLATE="$TRACKB/chaos/templates/$FAULT.yaml"
 COMMITTED=$("$PY" -m provrca_bench.trackb.dose_rule committed --fault "$FAULT")
 EFFECTIVE=${WORKERS:-$COMMITTED}
+# the committed mem dose is two numbers since the 4 Dec amendment (workers 1 AND size 64MB), so the
+# size is recorded the same way the worker count is: committed, effective, and whether it was overridden
+if [ "$FAULT" = mem ]; then
+  SIZE_COMMITTED=$("$PY" -m provrca_bench.trackb.dose_rule step --type mem --committed)
+  SIZE_EFFECTIVE=$(if [ -n "$SIZE" ]; then "$PY" -m provrca_bench.trackb.dose_rule step --type mem --parse-size "$SIZE"; else echo "$SIZE_COMMITTED"; fi)
+else
+  SIZE_COMMITTED=null; SIZE_EFFECTIVE=null
+fi
+# which code produced this capture: the A7 fingerprint pins the cluster, nothing pinned the tooling
+# (size-ladder review, change 9). Dirty or detached is recorded as such rather than guessed.
+REPO_COMMIT=$(cd "$TRACKB/.." && git rev-parse HEAD 2>/dev/null || echo unknown)
+REPO_DIRTY=$(cd "$TRACKB/.." && { [ -n "$(git status --porcelain 2>/dev/null)" ] && echo true || echo false; } 2>/dev/null || echo unknown)
 # the hook starts INJECT_LEAD s early: the target poller needs a baseline before the fault (and the
 # injector its preflight); a chaos object is applied at INJECT itself
 case $FAULT in disk|socket) INJECTOR=1; INJECT_LEAD=60 ;; *) INJECTOR=0; INJECT_LEAD=20 ;; esac
@@ -100,7 +118,11 @@ cluster = {"deployments": deps, "chaos_daemon_images": daemon}
 cluster["fingerprint"] = hashlib.sha256(json.dumps(cluster, sort_keys=True).encode()).hexdigest()
 json.dump({"cluster": cluster, "size": "$SIZE" or None, "kind": "incident", "fault": "$FAULT", "target": "$TARGET",
            "workers": json.loads("$EFFECTIVE" or "null"), "workers_committed": json.loads("$COMMITTED"),
-           "workers_override": "$WORKERS" != "", "label": "$LABEL" or None,
+           "workers_override": "$WORKERS" != "",
+           "size_bytes": json.loads("$SIZE_EFFECTIVE"), "size_committed": json.loads("$SIZE_COMMITTED"),
+           "size_override": "$SIZE" != "",
+           "repo_commit": "$REPO_COMMIT", "repo_dirty": json.loads("$REPO_DIRTY") if "$REPO_DIRTY" in ("true", "false") else "$REPO_DIRTY",
+           "label": "$LABEL" or None,
            "fault_duration_s": $FAULT_S, "pre_s": $PRE, "post_s": $POST,
            "tool": "inject_stressng" if $INJECTOR else "chaos-mesh", "inject_lead_s": $INJECT_LEAD,
            "template": "chaos/templates/$FAULT.yaml", "template_sha256": hashlib.sha256(t).hexdigest(),

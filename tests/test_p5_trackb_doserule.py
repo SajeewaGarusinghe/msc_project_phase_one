@@ -518,3 +518,239 @@ def test_chaos_liveness():
     assert not ic.chaos_liveness_verdict(polls + [{"t": 1400.0, "error": "poll failed"}], T0, T1)["valid"]
     assert not ic.chaos_liveness_verdict([p for p in polls if p["t"] < 1500], T0, T1)["valid"]
     assert not ic.chaos_liveness_verdict([], T0, T1)["valid"]
+
+
+# ---- the mem size ladder (decisions log 2026-12-04; size-ladder senior review) -------------------
+# memStress's `size` is the TOTAL split across workers (measured 4 Dec), so the worker ladder cannot
+# reach either RE2 range and mem steps on size instead. These tests pin the amendment's three
+# properties: the ladder is a closed set, a step label and its byte value are a bijection, and the
+# cpu/disk/socket types are untouched.
+
+MEM_R = {"checkoutservice": (216_040_243.0, 270_183_629.0),
+         "currencyservice": (120_912_486.0, 233_629_082.0)}
+
+
+def mem_res(**by_label):
+    """{step: {service: increment}} from kwargs like s64MB=(70e6, 70e6)"""
+    return {dr.parse_step("mem", k): dict(zip(dr.SERVICES, v)) for k, v in by_label.items()}
+
+
+def test_step_labels_round_trip_and_are_canonical():
+    for t in dr.STRESS_TYPES:
+        for step in dr.LADDERS[t]:
+            lab = dr.format_step(t, step)
+            assert dr.parse_step(t, lab) == step
+            assert lab.startswith("w" if dr.STEP_KIND[t] == "workers" else "s")
+    assert dr.format_step("mem", 64_000_000) == "s64MB"
+    assert dr.format_step("cpu", 2) == "w2"
+
+
+@pytest.mark.parametrize("bad", ["s64000KB", "s64MiB", "s64mb", "s0MB", "s064MB", "w2", "64MB", "s1.5GB"])
+def test_parse_step_refuses_non_canonical_mem_labels(bad):
+    with pytest.raises(ValueError):
+        dr.parse_step("mem", bad)
+
+
+@pytest.mark.parametrize("bad", ["w0", "s64MB", "2", "w-1"])
+def test_parse_step_refuses_wrong_form_for_worker_types(bad):
+    with pytest.raises(ValueError):
+        dr.parse_step("cpu", bad)
+
+
+def test_committed_mem_dose_is_pinned_to_the_template_in_both_numbers():
+    """since the amendment the committed mem dose is TWO numbers; both must match the YAML"""
+    t = (dr.TEMPLATES / "mem.yaml").read_text()
+    assert dr.template_workers("mem", t) == dr.COMMITTED["mem"] == 1
+    assert dr.template_size("mem", t) == dr.LADDERS["mem"][0] == dr.COMMITTED_STEP["mem"]
+    assert dr.template_size("cpu", (dr.TEMPLATES / "cpu.yaml").read_text()) is None
+
+
+def test_format_step_survives_the_round_trip_through_the_rendered_yaml():
+    """the byte value must agree with the string Chaos Mesh actually parses, not only with itself"""
+    text = (dr.TEMPLATES / "mem.yaml").read_text()
+    for step in dr.LADDERS["mem"]:
+        size = dr.format_step("mem", step)[1:]
+        out = dr.fill_template("mem", text, "n", "checkoutservice", "700s", size=size)
+        assert f'size: "{size}"' in out
+        assert dr.parse_size(size) == step
+
+
+def test_on_ladder_is_a_closed_set():
+    assert all(dr.on_ladder("mem", s) for s in dr.LADDERS["mem"])
+    for off in (100_000_000, 212_000_001, 300_000_000, 64_000_001):
+        assert not dr.on_ladder("mem", off)
+
+
+def test_decide_can_never_return_an_off_ladder_step():
+    """the real guarantee behind "no dose outside the ladder": even if an off-ladder probe exists,
+    `decide` iterates the ladder, never `results`, so it cannot be selected"""
+    results = mem_res(s64MB=(70e6, 70e6))
+    results[300_000_000] = dict(zip(dr.SERVICES, (220e6, 220e6)))      # an off-ladder probe, inside
+    d = dr.decide(results, MEM_R, dr.COMMITTED_STEP["mem"], ladder=dr.LADDERS["mem"],
+                  step_kind="size", ftype="mem")
+    assert d["step"] != 300_000_000
+    assert d["next_probe"] in dr.LADDERS["mem"]
+
+
+def test_mem_walk_climbs_the_size_ladder_and_stops_when_inside_on_both():
+    below = (70e6, 70e6)                       # the committed 64MB: below on both
+    d = dr.decide(mem_res(s64MB=below), MEM_R, dr.COMMITTED_STEP["mem"], ladder=dr.LADDERS["mem"],
+                  step_kind="size", ftype="mem")
+    assert d["status"] == "pending" and d["next_probe"] == 128_000_000
+    assert d["next_probe_label"] == "s128MB" and d["direction"] == "up"
+    # 128MB inside on currency only -> keep walking; 212MB inside on both -> stop there
+    d = dr.decide(mem_res(s64MB=below, s128MB=(134e6, 134e6), s192MB=(198e6, 198e6),
+                          s212MB=(218e6, 218e6)),
+                  MEM_R, dr.COMMITTED_STEP["mem"], ladder=dr.LADDERS["mem"],
+                  step_kind="size", ftype="mem")
+    assert d["status"] == "final" and d["step"] == 212_000_000 and d["step_label"] == "s212MB"
+    assert d["workers"] is None                # a size is never reported under the name "workers"
+    assert "size" in d["rule"] and "worker count" not in d["rule"]
+
+
+def test_mem_walk_exhausted_keeps_the_committed_dose_and_discloses():
+    d = dr.decide(mem_res(s64MB=(70e6, 70e6), s128MB=(134e6, 134e6), s192MB=(198e6, 198e6),
+                          s212MB=(210e6, 210e6)),                     # still below checkoutservice
+                  MEM_R, dr.COMMITTED_STEP["mem"], ladder=dr.LADDERS["mem"],
+                  step_kind="size", ftype="mem")
+    assert d["status"] == "final" and d["step"] == 64_000_000 and d["disclose"] is True
+
+
+def test_worker_types_keep_their_wording_and_their_workers_key():
+    d = dr.decide(res(w2=(15.0, 150.0)), R, committed=2)
+    assert d["step"] == d["workers"] == 2 and d["step_label"] == "w2"
+    assert d["step_kind"] == "workers"
+
+
+def _mem_probe_case(base: Path, svc: str, step: int, pre: float, post: float, fp="f1",
+                    marker=True, plan_size=True) -> Path:
+    """a mem probe export, labelled and planned by SIZE (the step since the 4 Dec amendment)"""
+    lab = f"mem-{svc}-{dr.format_step('mem', step)}"
+    d = base / "dose_probe" / lab / "1"
+    d.mkdir(parents=True)
+    t = np.arange(T - 720, T + 721)
+    pd.DataFrame({"time": t, f"{svc}_{dr.PRIMARY['mem']}": np.where(t < T, pre, post)}).to_csv(
+        d / "metrics.csv", index=False)
+    (d / "inject_time.txt").write_text(str(T))
+    plan = {"fault": "mem", "target": svc, "workers": 1, "cluster": {"fingerprint": fp}}
+    if plan_size:
+        plan["size"] = dr.format_step("mem", step)[1:]
+        plan["size_bytes"] = step
+    (d / "stress.json").write_text(json.dumps({"plan": plan}))
+    if marker:
+        (d / dr.MARKER).write_text(json.dumps({"raw": f"/raw/{lab}", "metrics_csv_sha256": "x"}))
+    return d
+
+
+def _mem_ranges():
+    return {"mem": {s: {"primary": {"lo": MEM_R[s][0], "hi": MEM_R[s][1]}, "secondary": {}}
+                    for s in dr.SERVICES}}
+
+
+def test_evaluate_mem_walks_the_size_ladder_end_to_end(tmp_path):
+    """the forgotten-`ladder=` trap: with the worker ladder, `decide` would find no step above
+    64,000,000, return a well-formed "keep the committed dose and disclose", and every test that
+    passes the ladder explicitly would still pass. Only going through `evaluate` catches it."""
+    cs = [_mem_probe_case(tmp_path, s, 64_000_000, 16.7e6, 16.7e6 + 70e6) for s in dr.SERVICES]
+    out = dr.evaluate("mem", cs, _mem_ranges())
+    assert out["step_kind"] == "size"
+    d = out["decision"]
+    assert d["status"] == "pending", f"expected a walk up the size ladder, got {d['rule']!r}"
+    assert d["next_probe"] == 128_000_000 and d["next_probe_label"] == "s128MB"
+    assert d["ladder"] == list(dr.LADDERS["mem"])
+    assert out["probes"][0]["step_label"].startswith("s")
+    assert out["probes"][0]["workers"] is None
+
+
+def test_evaluate_mem_refuses_a_capture_with_no_size(tmp_path):
+    cs = [_mem_probe_case(tmp_path, s, 64_000_000, 16.7e6, 86.7e6, plan_size=False) for s in dr.SERVICES]
+    with pytest.raises(SystemExit, match="no `size`"):
+        dr.evaluate("mem", cs, _mem_ranges())
+
+
+def test_probe_identity_refuses_a_stale_worker_labelled_mem_probe(tmp_path):
+    d = tmp_path / "dose_probe" / "mem-checkoutservice-w1" / "1"
+    d.mkdir(parents=True)
+    with pytest.raises(ValueError, match="4 Dec amendment"):
+        dr.probe_identity(d)
+
+
+def test_ledger_invalid_twice_on_a_size_step(tmp_path):
+    lab = "dose_probe/mem-checkoutservice-s192MB"
+    (tmp_path / "mem-checkoutservice-s192MB" / "1").mkdir(parents=True)
+    ledger = [{"label": lab, "stage": "export", "rc": 3, "raw": "/r1"},
+              {"label": lab, "stage": "export", "rc": 3, "raw": "/r2"}]
+    assert dr.ledger_invalid_twice("mem", ledger, tmp_path) == {(192_000_000, "checkoutservice")}
+
+
+def test_ledger_invalid_twice_refuses_a_stale_mem_worker_label(tmp_path):
+    """a stale `-w1` mem entry must be refused, not silently skipped: skipping it would drop an
+    invalid-twice record and let the walk behave as if the step had never been tried"""
+    ledger = [{"label": "dose_probe/mem-checkoutservice-w1", "stage": "export", "rc": 3, "raw": "/r"}]
+    with pytest.raises(SystemExit, match="mem steps on size"):
+        dr.ledger_invalid_twice("mem", ledger, tmp_path)
+
+
+def test_ranges_file_records_the_per_type_ladders_without_touching_the_ranges():
+    rf = json.loads(dr.RANGES_FILE.read_text())
+    assert rf["committed_workers"] == dr.COMMITTED           # unchanged meaning and values
+    assert rf["ladder"] == list(dr.LADDER)
+    assert rf["step_kind"] == dr.STEP_KIND
+    assert rf["committed_step"] == dr.COMMITTED_STEP
+    assert rf["ladders"] == {t: list(dr.LADDERS[t]) for t in dr.STRESS_TYPES}
+
+
+# ---- the shell/module contract: labels, globs and ladders live in one place ---------------------
+
+def _step_cli(*args) -> str:
+    import sys as _sys
+    r = subprocess.run([_sys.executable, "-m", "provrca_bench.trackb.dose_rule", "step", *args],
+                       capture_output=True, text=True, cwd=ROOT)
+    assert r.returncode == 0, r.stderr
+    return r.stdout.strip()
+
+
+def test_step_glob_matches_only_its_own_types_probe_dirs(tmp_path):
+    """`dose_probes.sh` used to glob `$TYPE-*-w*/1`. With mem stepping on size that glob matches
+    nothing, so every finished mem probe would be invisible to the decision and the campaign would
+    sit at "pending" forever with no error. The glob now comes from the module."""
+    for name in ("mem-checkoutservice-s64MB", "mem-currencyservice-s212MB",
+                 "cpu-checkoutservice-w2", "socket-currencyservice-w4"):
+        (tmp_path / name / "1").mkdir(parents=True)
+    for ftype, expected in (("mem", {"mem-checkoutservice-s64MB", "mem-currencyservice-s212MB"}),
+                            ("cpu", {"cpu-checkoutservice-w2"}),
+                            ("socket", {"socket-currencyservice-w4"})):
+        g = _step_cli("--type", ftype, "--glob")
+        found = {p.parent.name for p in tmp_path.glob(f"{g}/1")}
+        assert found == expected, f"{ftype}: glob {g!r} found {found}"
+
+
+def test_dose_probes_sh_spells_no_step_label_itself():
+    """every label, glob and ladder must come from `dose_rule step`, so the shell and the module
+    cannot drift apart (the `-w` glob above is what happens when they do)"""
+    src = (ROOT / "trackb" / "scripts" / "dose_probes.sh").read_text()
+    body = "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
+    for bad in ("-w$W", "-w*", "1|2|4|8"):
+        assert bad not in body, f"dose_probes.sh still spells {bad!r} itself"
+
+
+def test_capture_incident_sh_refuses_an_off_ladder_size():
+    """the hand-run hole: the form was validated, the ladder was not, so a hand-run capture could
+    put an off-ladder dose into the probe tree"""
+    src = (ROOT / "trackb" / "scripts" / "capture_incident.sh").read_text()
+    assert "dose_rule step --type mem --check" in src
+
+
+@pytest.mark.parametrize("ftype,flag", [("mem", "--parse-size"), ("cpu", "--parse-size")])
+def test_step_cli_refuses_the_wrong_step_kind(ftype, flag):
+    import sys as _sys
+    r = subprocess.run([_sys.executable, "-m", "provrca_bench.trackb.dose_rule", "step",
+                        "--type", ftype, flag, "64MB"], capture_output=True, text=True, cwd=ROOT)
+    assert (r.returncode == 0) == (ftype == "mem")
+
+
+def test_step_cli_check_refuses_an_off_ladder_dose():
+    import sys as _sys
+    r = subprocess.run([_sys.executable, "-m", "provrca_bench.trackb.dose_rule", "step",
+                        "--type", "mem", "--check", "300MB"], capture_output=True, text=True, cwd=ROOT)
+    assert r.returncode != 0 and "not on the mem ladder" in r.stderr

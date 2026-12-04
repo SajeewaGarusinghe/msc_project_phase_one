@@ -24,6 +24,44 @@
   "disk": "container-blkio-device-usage-total",
   "socket": "container-sockets"
  },
+ "step_kind": {
+  "cpu": "workers",
+  "disk": "workers",
+  "socket": "workers",
+  "mem": "size"
+ },
+ "committed_step": {
+  "cpu": 2,
+  "disk": 1,
+  "socket": 2,
+  "mem": 64000000
+ },
+ "ladders": {
+  "cpu": [
+   1,
+   2,
+   4,
+   8
+  ],
+  "mem": [
+   64000000,
+   128000000,
+   192000000,
+   212000000
+  ],
+  "disk": [
+   1,
+   2,
+   4,
+   8
+  ],
+  "socket": [
+   1,
+   2,
+   4,
+   8
+  ]
+ },
  "ranges": {
   "socket": {
    "currencyservice": {

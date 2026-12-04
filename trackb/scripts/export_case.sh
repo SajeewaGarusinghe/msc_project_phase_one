@@ -157,6 +157,10 @@ log "gRPC codes observed (descriptive; no rule verdicts)"
   --envoy "$CASE/istio-proxy-access.jsonl" --start "$START" --inject "$INJECT" --end "$END" > "$RAW/grpc_codes.json"
 [ -f "$RAW/stress.json" ] && cp "$RAW/stress.json" "$CASE/stress.json"
 [ -f "$RAW/injector.json" ] && cp "$RAW/injector.json" "$CASE/injector.json"
+# the manifest that was actually applied, not just the source template's hash: without it the dose
+# recorded in stress.json is only a copy of the shell variable that produced it, and the probe's
+# claim about its own dose is unfalsifiable (size-ladder review, change 6)
+[ -f "$RAW/chaos.yaml" ] && cp "$RAW/chaos.yaml" "$CASE/chaos-applied.yaml"
 log "check the case loads"
 "$PY" -m provrca_bench.trackb.check_case "$CASE" > "$RAW/check_case.json" || true
 grep '"result"' "$RAW/check_case.json" | tail -1
