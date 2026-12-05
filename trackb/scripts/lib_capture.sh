@@ -89,7 +89,21 @@ _prom_forward() {   # PROM_URL for the gate (and later checks) while the capture
   for _ in $(seq 30); do curl -sf "$PROM_URL/-/ready" >/dev/null && return 0; sleep 1; done
   echo "prometheus port-forward not ready" >&2; exit 1
 }
-_prom_stop() { [ -n "${PROM_PF:-}" ] && { pkill -P "$PROM_PF" 2>/dev/null; kill "$PROM_PF" 2>/dev/null || true; }; return 0; }
+# _prom_stop: end the port-forward. EVERY command here must succeed, and the function must be safe
+# to call twice. It is called once on the success path (run_capture) and again from
+# capture_incident.sh's EXIT trap, and `pkill -P` returns 1 when the pid has no children -- which is
+# exactly the state the second call finds. Under `set -e`, inside a trap, that 1 ended the shell at
+# the trap's first command: the capture exited 1 after writing a complete, healthy capture, and the
+# trap never reached `touch .abort`, so nothing recorded why. That is what rejected the first cpu
+# dose probe on 2026-12-04 (09-results/p5/2026-12-04-cpu-probe-failure/). Reproduced verbatim, twice.
+_prom_stop() {
+  if [ -n "${PROM_PF:-}" ]; then
+    pkill -P "$PROM_PF" 2>/dev/null || true
+    kill "$PROM_PF" 2>/dev/null || true
+    PROM_PF=""
+  fi
+  return 0
+}
 # _lag_poll (decision 2): every 15 s, now - the newest span end in the collector file's last line
 _lag_poll() {
   while [ ! -f "$RAW/.stop-lag" ]; do
@@ -114,7 +128,13 @@ for p in json.load(sys.stdin)["items"]:
       f="$RAW/logs-follow/${pod}__${ctr}.log"
       [ -e "$f" ] && continue
       : > "$f"
-      ( k -n ob logs -f "$pod" -c "$ctr" --timestamps --since-time="$since" >> "$f" 2>/dev/null 8>&- & echo $! >> "$RAW/.follow-pids" )
+      # `kubectl` directly, never the `k` function: backgrounding a function makes $! the subshell
+      # that runs it, so the recorded pid was the wrapper and the kill below left every
+      # `kubectl logs -f` running (measured 4 Dec: 23 orphans still streaming 33 min after a capture,
+      # 1.4 GB, one kubelet inotify instance each -- the resource need_inotify exists for).
+      kubectl --context "$CTX" -n ob logs -f "$pod" -c "$ctr" --timestamps \
+        --since-time="$since" >> "$f" 2>/dev/null 8>&- &
+      echo $! >> "$RAW/.follow-pids"
     done
     k -n ob get pods -o json > "$RAW/.pods-now.json" 2>/dev/null && python3 - "$RAW" <<'PY'
 import json, sys, pathlib
@@ -127,6 +147,30 @@ seen.write_text(json.dumps(d))
 PY
     sleep 3
   done
+}
+
+# _follow_stop SINCE: end every follower of this capture and record whether any survived. The
+# streams must be dead before anything reads or copies their files, and a survivor degrades every
+# later capture, so the outcome is recorded rather than assumed.
+_follow_stop() {
+  local since=$1 p recorded=0 left
+  if [ -s "$RAW/.follow-pids" ]; then
+    while read -r p; do
+      [ -n "$p" ] || continue; recorded=$((recorded + 1)); kill -TERM "$p" 2>/dev/null || true
+    done < "$RAW/.follow-pids"
+    sleep 2
+    while read -r p; do
+      [ -n "$p" ] || continue; kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null || true
+    done < "$RAW/.follow-pids"
+    sleep 1
+  fi
+  # scoped to THIS capture by its --since-time, so a concurrent capture's streams are not counted
+  # pgrep -c prints the count and exits 1 when nothing matches, so both are handled
+  left=$(pgrep -fc -- "logs -f .*--since-time=$since" 2>/dev/null | tr -cd '0-9' || true); left=${left:-0}
+  python3 -c "import json; print(json.dumps({'recorded': $recorded, 'streams_left': $left}))" \
+    > "$RAW/followers-stopped.json"
+  [ "$left" = 0 ] || echo "WARNING: $left log followers of this capture are still running" >&2
+  return 0
 }
 
 run_capture() {
@@ -210,13 +254,19 @@ for p in json.load(open(sys.argv[1]))["items"]:
         if c.get("restartPolicy") == "Always":   # native sidecars (istio-proxy)
             print(p["metadata"]["name"], c["name"], sep="\t")
 PY
+  # the followers are stopped FIRST, so that every stream is frozen before it is read or copied:
+  # the post-hoc read below and the reconciliation after it both compare and copy these files, and a
+  # file still being appended to is counted at one length and copied at another (measured 4 Dec:
+  # log-sources.tsv recorded 211,749 lines for a stream whose exported copy has 211,821).
+  if [ -n "$FOLLOW" ]; then
+    touch "$RAW/.stop-follow"; wait "$FOLLOW" 2>/dev/null || true
+    _follow_stop "$SINCE"
+  fi
   while IFS=$'\t' read -r pod ctr; do
     k -n ob logs "$pod" -c "$ctr" --timestamps --since-time="$SINCE" > "$RAW/logs/${pod}__${ctr}.log"
   done < "$RAW/containers.tsv"
   # pods.json: every pod seen during the window (a deleted pod's owner is still needed by kubelogs)
   if [ -n "$FOLLOW" ]; then
-    touch "$RAW/.stop-follow"; wait "$FOLLOW" 2>/dev/null || true
-    xargs -r kill < "$RAW/.follow-pids" 2>/dev/null || true
     # a stream of a pod that no longer exists is taken from its follower
     # and a live stream replaces the post-hoc read when it holds more lines: kubelet rotation
     # (container-log-max-size) can drop the start of a busy sidecar's log before the post-hoc

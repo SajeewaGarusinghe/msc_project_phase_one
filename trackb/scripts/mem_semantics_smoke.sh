@@ -29,7 +29,7 @@ PORT=${PROM_PORT:-$((19100 + RANDOM % 800))}
 k -n monitoring port-forward svc/prometheus-server "$PORT:80" >/dev/null 2>&1 8>&- &
 PF=$!
 cleanup() { k -n ob delete stresschaos -l smoke=mem-semantics --timeout=120s >/dev/null 2>&1 || true
-            pkill -P $PF 2>/dev/null; kill $PF 2>/dev/null || true; }
+            pkill -P $PF 2>/dev/null || true; kill $PF 2>/dev/null || true; }
 trap cleanup EXIT
 for _ in $(seq 30); do curl -sf "http://127.0.0.1:$PORT/-/ready" >/dev/null && break; sleep 1; done
 

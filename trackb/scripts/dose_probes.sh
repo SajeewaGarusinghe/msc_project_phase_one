@@ -125,14 +125,21 @@ probe() {   # SVC
     rc=0
     if [ "$KIND" = size ]; then STEP_OPT=(--size "$WLAB_PLAIN"); else STEP_OPT=(--workers "$W"); fi
     INCIDENT_RAW=$raw RERUN_OF=$rerun_of RERUN_INDEX=$idx "$S/capture_incident.sh" "$TYPE" "$svc" "${STEP_OPT[@]}" --label "$label" > "$raw.stdout" || rc=$?
-    if [ "$rc" != 0 ] || [ "$(tail -n 1 "$raw.stdout")" != "$raw" ]; then
+    # two different things reject a capture here, and the ledger used to write rc 1 for both, so the
+    # record could not say which (4 Dec: an hour went into not establishing it). Say which, and keep
+    # the capture's real exit status rather than the substituted 1.
+    last=$(tail -n 1 "$raw.stdout" 2>/dev/null || true)
+    why=""
+    [ "$rc" = 0 ] || why="exit_$rc"
+    [ "$last" = "$raw" ] || why="${why:+$why,}stdout_tail=${last:-<empty>}"
+    if [ -n "$why" ]; then
       [ "$rc" != 0 ] || rc=1
       if [ -f "$raw/stress-actions.jsonl" ] && grep -q '"action": "inject_reached"' "$raw/stress-actions.jsonl"; then
-        ledger "$label" capture "$rc" "$raw" "$idx"
-        echo "capture failed after INJECT for $label (rc $rc): a failed attempt; stopping" >&2
+        ledger "$label" capture "$rc" "$raw" "$idx" "$why"
+        echo "capture failed after INJECT for $label ($why): a failed attempt; stopping" >&2
       else
-        ledger "$label" preflight "$rc" "$raw" "$idx"
-        echo "capture refused before INJECT for $label (rc $rc): not an attempt; stopping" >&2
+        ledger "$label" preflight "$rc" "$raw" "$idx" "$why"
+        echo "capture refused before INJECT for $label ($why): not an attempt; stopping" >&2
       fi
       exit 1
     fi

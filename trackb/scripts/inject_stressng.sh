@@ -33,5 +33,5 @@ trap 'kill -TERM $PYPID 2>/dev/null' INT TERM HUP
 wait $PYPID || rc=$?
 # a trapped signal interrupts the first wait; wait again for the python cleanup to finish
 while kill -0 $PYPID 2>/dev/null; do wait $PYPID || rc=$?; done
-[ -n "$PF" ] && { pkill -P "$PF" 2>/dev/null; kill "$PF" 2>/dev/null || true; }
+[ -n "$PF" ] && { pkill -P "$PF" 2>/dev/null || true; kill "$PF" 2>/dev/null || true; }
 exit $rc
