@@ -59,8 +59,16 @@ step_label() { "${DR[@]}" step --type "$TYPE" --format "$1"; }
 step_committed() { "${DR[@]}" step --type "$TYPE" --committed; }
 step_on_ladder() { "${DR[@]}" step --type "$TYPE" --check "$1"; }      # prints the step, exits 2 if off-ladder
 probe_label() { "${DR[@]}" step --type "$TYPE" --label-of "$1" "$2"; }
+# K43: the glob must NOT be inside the quotes. A `*` that arrives through a quoted parameter
+# expansion is not a pattern character, so `"$PD/$g"/1` was one literal word that cannot exist and
+# `nullglob` never applied -- every finished probe was invisible to `decision()`, for every type,
+# with exit 0 and no error. `"$PD"/$g/1` quotes the path and leaves the pattern bare; bash sorts
+# the result, so the written decision is reproducible. `return 0` because the body's last command
+# is a test: without it the function returns 1 whenever the last-sorted probe dir lacks the marker
+# (an interrupted probe), which under lib.sh's `set -e` would abort any caller that is not a
+# process substitution.
 cases_of_type() { shopt -s nullglob; local g c; g=$("${DR[@]}" step --type "$TYPE" --glob)
-  for c in "$PD/$g"/1; do [ -f "$c/.export_complete" ] && echo "$c"; done; }
+  for c in "$PD"/$g/1; do [ -f "$c/.export_complete" ] && echo "$c"; done; return 0; }
 decision() { mapfile -t CS < <(cases_of_type); "${DR[@]}" decide --type "$TYPE" --ledger "$LEDGER" --probe-root "$PD" "${CS[@]}"; }
 field() { python3 -c 'import json,sys; v=json.load(sys.stdin)["decision"].get(sys.argv[1]); print("" if v is None else v)' "$1"; }
 

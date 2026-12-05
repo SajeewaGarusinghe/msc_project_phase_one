@@ -754,3 +754,98 @@ def test_step_cli_check_refuses_an_off_ladder_dose():
     r = subprocess.run([_sys.executable, "-m", "provrca_bench.trackb.dose_rule", "step",
                         "--type", "mem", "--check", "300MB"], capture_output=True, text=True, cwd=ROOT)
     assert r.returncode != 0 and "not on the mem ladder" in r.stderr
+
+
+# ---- K43: the shell must actually expand the glob the module hands it --------------------------
+# test_step_glob_matches_only_its_own_types_probe_dirs above guards the same hazard and MISSES it:
+# it asserts on `tmp_path.glob(f"{g}/1")`, i.e. PYTHON's expansion of the module's pattern, so it
+# passed throughout the campaign while the shell found nothing. These two test what BASH does with
+# that pattern, by running the shipped functions out of `dose_probes.sh`.
+
+import sys  # noqa: E402
+
+DOSE_PROBES_SH = ROOT / "trackb" / "scripts" / "dose_probes.sh"
+
+
+def _shipped_function(name: str) -> str:
+    """the text of one function of dose_probes.sh as shipped, so these tests exercise the real line
+    rather than a copy that can drift from it"""
+    import re
+    src = DOSE_PROBES_SH.read_text()
+    m = re.search(rf"^{name}\(\) \{{.*?\}}\s*$", src, re.M | re.S)
+    assert m, f"{name}() not found in {DOSE_PROBES_SH.name} -- renamed? update this test with it"
+    body = m.group(0)
+    assert "--glob" in body or name != "cases_of_type", \
+        "cases_of_type no longer asks the module for its glob; the shell must spell none itself"
+    r = subprocess.run(["bash", "-n"], input=body, capture_output=True, text=True)
+    assert r.returncode == 0, f"{name}() does not parse: {r.stderr}"
+    return body
+
+
+def _run_shell(program: str, cwd=None):
+    return subprocess.run(["bash", "-c", program], capture_output=True, text=True, cwd=cwd or ROOT)
+
+
+def _probe_tree(root):
+    """one complete probe per type, plus two INCOMPLETE dirs that sort LAST within their type, so a
+    function whose last command is the marker test is caught returning non-zero (K43's second half)"""
+    complete = {"cpu": {"cpu-checkoutservice-w2", "cpu-currencyservice-w2"},
+                "mem": {"mem-checkoutservice-s64MB"},
+                "disk": {"disk-currencyservice-w1"},
+                "socket": {"socket-checkoutservice-w2"}}
+    incomplete = {"cpu-currencyservice-w8", "socket-currencyservice-w8"}
+    for name in {n for v in complete.values() for n in v} | incomplete:
+        (root / name / "1").mkdir(parents=True)
+        if name not in incomplete:
+            (root / name / "1" / ".export_complete").touch()
+    return complete
+
+
+@pytest.mark.parametrize("ftype", ["cpu", "mem", "disk", "socket"])
+def test_cases_of_type_expands_the_glob_in_the_shell(tmp_path, ftype):
+    """K43. `for c in "$PD/$g"/1` put the `*` inside double quotes, so bash never treated the word
+    as a pattern (nullglob cannot help: it applies to patterns, and this was not one). The loop ran
+    once over a literal path that cannot exist, so every exported probe was invisible to the
+    decision, for every type, with exit 0 and no error. The `$PD` here contains a SPACE, because
+    that is what rules out the fully unquoted `$PD/$g/1`."""
+    pd = tmp_path / "probe root"            # the space is deliberate
+    pd.mkdir()
+    complete = _probe_tree(pd)
+    prog = "\n".join([
+        "set -euo pipefail",                # the real driver's options (lib.sh:2)
+        f'TYPE={ftype}', f'PD="{pd}"',
+        f'DR=({sys.executable} -m provrca_bench.trackb.dose_rule)',
+        _shipped_function("cases_of_type"),
+        "cases_of_type",
+    ])
+    r = _run_shell(prog)
+    found = {Path(ln).parent.name for ln in r.stdout.splitlines() if ln.strip()}
+    assert found == complete[ftype], (
+        f"{ftype}: the shell found {found or 'nothing'}, expected {complete[ftype]}\n{r.stderr}")
+    assert r.returncode == 0, (                     # asserted second: the set says more than the rc
+        f"cases_of_type returned {r.returncode}; its last command is the marker test, so it needs an "
+        f"explicit `return 0` or an incomplete probe dir sorting last makes it fail\n{r.stderr}")
+
+
+def test_decision_reaches_decide_with_the_cases_the_shell_found(tmp_path):
+    """the other half of the path from marker files to a decision: `decision()` wires cases_of_type
+    into `decide` through `mapfile` and `"${CS[@]}"` (dose_probes.sh:64). With K43 that wiring
+    carried an empty array and `decide` answered "no probes yet" -- pending, next = the committed
+    step -- which is why the driver could never advance along the ladder."""
+    pd = tmp_path / "probe root"; pd.mkdir()
+    _probe_tree(pd)
+    ledger = pd / "attempts.jsonl"; ledger.touch()
+    prog = "\n".join([
+        "set -euo pipefail",
+        'TYPE=cpu', f'PD="{pd}"', f'LEDGER="{ledger}"',
+        f'DR=({sys.executable} -m provrca_bench.trackb.dose_rule)',
+        _shipped_function("cases_of_type"),
+        _shipped_function("decision"),
+        "decision",
+    ])
+    r = _run_shell(prog)
+    # the fixture's case dirs hold no metrics, so `decide` must FAIL trying to read them -- which is
+    # itself the proof that the cases reached it. Silence with a "no probes yet" answer is the bug.
+    assert "probe root" in (r.stderr + r.stdout), (
+        "decision() reached `decide` with no case paths at all: the mapfile/\"${CS[@]}\" wiring is "
+        f"broken, which is K43's signature\nrc={r.returncode}\n{r.stdout[:400]}\n{r.stderr[:400]}")
