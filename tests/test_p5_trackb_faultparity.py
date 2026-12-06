@@ -392,3 +392,137 @@ def test_lock_nested_without_holder(tmp_path):
     env.pop("TRACKB_LOCK_HOLDER", None)
     r = subprocess.run(["bash", str(sc), "nested"], capture_output=True, text=True, env=env, timeout=30)
     assert "NESTED_OK" not in r.stdout and r.returncode == 75
+
+
+# --- the 4 Dec capture failure: a trap that ends the shell at its first command ----------------
+# The first cpu dose probe produced a complete, healthy capture and was still rejected. The cause
+# was `_prom_stop`'s `pkill -P`, which returns 1 when the pid has no children -- exactly the state
+# capture_incident.sh's EXIT trap finds, because run_capture has already called `_prom_stop` on the
+# success path. Under `set -e`, in a trap, that 1 ends the shell at the trap's FIRST command: exit
+# status 1, no `.abort`, no stderr, after the raw dir had been echoed. 82 dose-rule tests passed on
+# the same commit, because the bug lives in the interaction between `set -e`, a trap and a function
+# that is called twice -- nothing a unit test over `_prom_stop` alone would reach. These tests run
+# the real functions, lifted from the real files, which is the only level the bug exists at.
+
+def _function_text(path, name):
+    """the text of one shell function, from the real file (so the test binds the shipped code)"""
+    src = (REPO / path).read_text().splitlines()
+    start = next(i for i, l in enumerate(src) if l.startswith(f"{name}()"))
+    depth, out = 0, []
+    for line in src[start:]:
+        out.append(line)
+        depth += line.count("{") - line.count("}")
+        if depth == 0 and len(out) > 1:
+            break
+    return "\n".join(out)
+
+
+def _trap_harness(tmp_path, prom_pf_alive):
+    """the real _prom_stop and the real _incident_exit, on a capture that SUCCEEDED"""
+    import os
+    import subprocess
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "chaos.yaml").write_text("kind: StressChaos\n")
+    script = tmp_path / "trap.sh"
+    script.write_text(f"""set -euo pipefail
+{_function_text("trackb/scripts/lib_capture.sh", "_prom_stop")}
+{_function_text("trackb/scripts/capture_incident.sh", "_descendants")}
+{_function_text("trackb/scripts/capture_incident.sh", "_incident_exit")}
+k() {{ return 0; }}          # no cluster in a test
+RAW={raw}
+MAIN_PID=$$
+INJECTOR=0
+pf() {{ sleep 30; }}
+pf & PROM_PF=$!
+{"" if prom_pf_alive else "_prom_stop   # the success-path call (lib_capture.sh run_capture)"}
+trap _incident_exit EXIT
+echo "$RAW"                 # the capture's last line: it succeeded
+""")
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=60,
+                       env={**os.environ})
+    return r, raw
+
+
+def test_exit_trap_does_not_fail_a_capture_that_succeeded(tmp_path):
+    """the regression: _prom_stop has already run, so the trap's call finds no child to pkill.
+    The capture must still exit 0 -- this is the exact failure of 2026-12-04."""
+    r, raw = _trap_harness(tmp_path, prom_pf_alive=False)
+    assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+    assert r.stdout.strip().splitlines()[-1] == str(raw), r.stdout
+    assert not (raw / ".abort").exists(), "a successful capture must not be marked aborted"
+
+
+def test_exit_trap_is_also_clean_when_the_port_forward_is_still_up(tmp_path):
+    """the other order (the trap is the first stopper) must behave the same way"""
+    r, raw = _trap_harness(tmp_path, prom_pf_alive=True)
+    assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+    assert not (raw / ".abort").exists()
+
+
+def test_prom_stop_is_idempotent_and_never_fails(tmp_path):
+    """called twice, three times, or with a pid that never existed: always 0"""
+    import subprocess
+    script = tmp_path / "ps.sh"
+    script.write_text(f"""set -euo pipefail
+{_function_text("trackb/scripts/lib_capture.sh", "_prom_stop")}
+pf() {{ sleep 30; }}
+pf & PROM_PF=$!
+_prom_stop; echo "first $?"
+_prom_stop; echo "second $?"
+PROM_PF=999999; _prom_stop; echo "stranger $?"
+PROM_PF=""; _prom_stop; echo "empty $?"
+""")
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+    assert [l.split()[-1] for l in r.stdout.split()[1::2]] == ["0", "0", "0", "0"], r.stdout
+
+
+@pytest.mark.parametrize("script", ["export_case.sh", "promq.sh", "smoke_chaos.sh",
+                                    "inject_stressng.sh", "mem_semantics_smoke.sh",
+                                    "lib_capture.sh"])
+def test_no_unguarded_pkill_remains(script):
+    """the same pattern in any cleanup path would end that script at its first cleanup command.
+    export_case.sh is the dangerous one: dose_probes.sh branches on its exit code (0/3/other)."""
+    for i, line in enumerate((REPO / "trackb" / "scripts" / script).read_text().splitlines(), 1):
+        if line.lstrip().startswith("#") or "pkill" not in line:
+            continue
+        after = line.split("pkill", 1)[1].split(";")[0]   # up to the end of the pkill command
+        assert "|| true" in after, f"{script}:{i}: unguarded pkill: {line.strip()}"
+
+
+@pytest.mark.parametrize("state,recorded", [("live", 2), ("missing", 0), ("dead", 1)])
+def test_follow_stop_never_fails_and_records_what_it_found(tmp_path, state, recorded):
+    """_follow_stop runs in a capture under `set -e`, after the window and before the logs are read:
+    it must end every follower, record the outcome, and never be the thing that fails the capture
+    (4 Dec: the followers were never killed at all, because $! was the wrapper subshell)"""
+    import subprocess
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    script = tmp_path / "fs.sh"
+    pids = {"live": 'sleep 40 & echo $! >> "$RAW/.follow-pids"\nsleep 40 & echo $! >> "$RAW/.follow-pids"',
+            "missing": "", "dead": 'echo 999999 > "$RAW/.follow-pids"'}[state]
+    script.write_text(f"""set -euo pipefail
+{_function_text("trackb/scripts/lib_capture.sh", "_follow_stop")}
+RAW={raw}
+{pids}
+_follow_stop "2026-12-05T00:00:00Z"
+""")
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+    got = json.loads((raw / "followers-stopped.json").read_text())
+    assert got == {"recorded": recorded, "streams_left": 0}, got
+
+
+def test_the_follower_pid_recorded_is_the_stream_not_a_wrapper():
+    """`k` is a function; backgrounding it makes $! the subshell, so the recorded pid was never the
+    `kubectl logs -f` process and the kill left every stream running. The stream must be started by
+    calling kubectl directly."""
+    src = (REPO / "trackb" / "scripts" / "lib_capture.sh").read_text()
+    block = src[src.index("_follow_all()"):src.index("_follow_stop()")]
+    started = [l for l in block.splitlines() if "logs -f" in l and not l.lstrip().startswith("#")]
+    assert started, "no follower start line found"
+    for line in started:
+        assert "kubectl" in line, f"follower started through a shell function: {line.strip()}"
+        assert not line.lstrip().startswith("( k "), line
+    assert "$!" in block and ".follow-pids" in block

@@ -52,7 +52,10 @@ if [ -e "${INJ_LOGS[0]}" ]; then
 fi
 PORT=${PROM_PORT:-19091}
 k -n monitoring port-forward svc/prometheus-server "$PORT:80" > "$RAW/port-forward.log" 2>&1 8>&- &
-PF=$!; trap 'pkill -P $PF 2>/dev/null; kill $PF 2>/dev/null || true' EXIT
+# `|| true` on pkill: it returns 1 when the pid has no children, and under `set -e` that 1,
+# in a trap, ends the shell at the trap's first command (4 Dec: it rejected a complete cpu
+# dose probe; 09-results/p5/2026-12-04-cpu-probe-failure/).
+PF=$!; trap 'pkill -P $PF 2>/dev/null || true; kill $PF 2>/dev/null || true' EXIT
 for _ in $(seq 30); do curl -sf "http://127.0.0.1:$PORT/-/ready" >/dev/null && break; sleep 1; done
 PROM="http://127.0.0.1:$PORT"
 FAULT_JSON=$(python3 -c "import json; print(json.dumps(json.load(open('$RAW/window.json')).get('fault')))")
@@ -157,6 +160,10 @@ log "gRPC codes observed (descriptive; no rule verdicts)"
   --envoy "$CASE/istio-proxy-access.jsonl" --start "$START" --inject "$INJECT" --end "$END" > "$RAW/grpc_codes.json"
 [ -f "$RAW/stress.json" ] && cp "$RAW/stress.json" "$CASE/stress.json"
 [ -f "$RAW/injector.json" ] && cp "$RAW/injector.json" "$CASE/injector.json"
+# the manifest that was actually applied, not just the source template's hash: without it the dose
+# recorded in stress.json is only a copy of the shell variable that produced it, and the probe's
+# claim about its own dose is unfalsifiable (size-ladder review, change 6)
+[ -f "$RAW/chaos.yaml" ] && cp "$RAW/chaos.yaml" "$CASE/chaos-applied.yaml"
 log "check the case loads"
 "$PY" -m provrca_bench.trackb.check_case "$CASE" > "$RAW/check_case.json" || true
 grep '"result"' "$RAW/check_case.json" | tail -1

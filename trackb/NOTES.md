@@ -557,4 +557,53 @@ any probe) and "Incident validity rules for Track B".
   `evaluate` refuses probes with different or missing fingerprints. **A8:** the up-walk stop rule is
   kept (added to the decisions-log amendment). **A9:** the injector's in-run validity uses the
   export's pre window ([capture START, inject_time), `--pre-start`).
-- Not done: A1 (record the cpu-ladder prediction), the A10 mid-fault tc check.
+- Not done: the A10 mid-fault tc check. (A1 *is* done: the cpu-ladder prediction is recorded in the
+  decisions log's 30 Nov addition. This line previously said otherwise and was corrected on 4 Dec after a
+  senior review pointed out the contradiction.)
+
+## memStress `size` semantics settled (R6, 4 Dec; decisions log 4 Dec)
+
+- **`size` is the total allocation, split evenly across workers** — payload per child is `size / workers`.
+  Measured twice: the binary run inside the chaos-daemon container outside any `ob` cgroup at workers
+  1/4/8 (payload per child 39,059 / 9,767 / 4,883 kB against 39,062 / 9,766 / 4,883), and
+  `scripts/mem_semantics_smoke.sh` inside the target's cgroup (Δ1 = 37.91 MB, Δ4 = 45.65 MB, ratio 1.204
+  against the pre-registered ≤ 1.5 = total, ≥ 2.5 = per worker).
+- **The CRD installed here documents the opposite** (`Size specifies N bytes consumed per vm worker`),
+  while the website and upstream say total. Do not re-open this from the CRD text.
+- Constant per-process overhead ≈ 4,465 kB (Go runtime and the shared binary), but **the container-level
+  increment is what the dose rule measures** and it is not the summed RSS (the binary's text pages are
+  shared): at workers 1, **Δ ≈ size + 5.9 MB**, each extra worker adding ≈ 2.6 MB.
+- Therefore the worker ladder tops out near 88 MB at the committed 64MB, against RE2 lower bounds of
+  216.04 MB (checkoutservice) and 120.91 MB (currencyservice): **it cannot reach**, so the mem ladder is
+  amended to vary `size` on **64 → 128 → 192 → 212MB** at workers 1.
+- **Unit convention:** Chaos Mesh parses sizes with go-humanize, so `64MB` is 64,000,000 B, not 67,108,864.
+- `scripts/mem_semantics_smoke.sh TARGET SIZE DURATION SETTLE` is a measurement script, not part of the
+  incident path: cluster lock, `need_no_stressng`, chaos `duration` plus an EXIT trap, containerStatuses
+  polled throughout, per-process RSS read from the node, Prometheus range queries at the real 15 s step.
+  `smoke_chaos.sh` could not do this job: it has no `--size`, polls no containerStatuses and captures no argv.
+## The size ladder in the tooling (4 Dec, its own reviewed step)
+
+- **One source of truth for a step.** `dose_rule.STEP_KIND` says a type steps on `workers` (cpu, disk,
+  socket) or on `size` (mem); `LADDERS` and `COMMITTED_STEP` are keyed by type. `COMMITTED` (workers) is
+  **unchanged** so the template and dev-range tests still bind. The shell spells no label, glob or ladder
+  of its own: `dose_probes.sh` goes through `dose_rule step --type T (--format|--parse|--check|--committed
+  |--ladder|--kind|--label-of|--glob)`.
+- **Labels** are `w<N>` or `s<SIZE>`, probe dirs `dose_probe/<type>-<service>-<label>/1`.
+  `format_step`/`parse_step` are a bijection — `64000KB` is refused for `64MB` — because the ledger and
+  `probe_state` are label-keyed and two spellings of one dose would be two probes.
+- **The ladder is a closed set.** `DOSE_PROBE_OVERRIDE` buys an operator a step out of ORDER, never a dose
+  off the ladder: `dose_probes.sh` and `capture_incident.sh` both refuse one, and `decide` iterates the
+  ladder rather than the results, so an off-ladder probe can never be returned as a decision.
+- **Provenance.** `capture_incident.sh` records `size_bytes`, `size_committed`, `size_override`,
+  `repo_commit` and `repo_dirty` in the plan JSON, and `export_case.sh` copies the applied `chaos.yaml`
+  into the case as `chaos-applied.yaml`, so the dose a probe actually ran at is falsifiable from the export.
+- **Non-regression** was shown, not assumed: a worktree at the pre-change commit plus a golden comparison
+  over all 27 cpu/disk/socket decision cases changed **0 pre-existing values**; the ranges file's `ranges`
+  subtree is byte-identical, with `step_kind`, `committed_step` and `ladders` added beside it.
+- **Campaign pinning:** the cpu, socket and disk probes run from the worker tree fingerprinted in
+  `09-results/p5/2026-12-04-dose-probes/tooling-fingerprint-campaign.txt`. None of this is synced to the
+  worker until disk finishes; the new fingerprint is recorded when it is.
+
+- **Probe order is cpu → socket → disk → mem** (decisions log 4 Dec): `capture_incident.sh` has never run
+  end to end against a real fault, and cpu is the only type with a quantitative pre-registered prediction,
+  so a tooling fault is unambiguous there.
