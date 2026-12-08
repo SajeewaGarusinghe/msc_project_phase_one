@@ -74,15 +74,15 @@ ghcr.io/k3d-io/k3d-tools                                        5.7.5           
 
 # Test image trackb/otlp-sender:0.2.0: built locally by scripts/24-test-image.sh, never pushed, so
 # no registry digest exists. Recorded as built on 2026-11-29T05:13:12Z:
-#   worker docker (containerd store): OCI index sha256:5b5a5c26...; inside the k3d nodes (after
-#   `k3d image import`): image ID (config digest) sha256:f3026fba..., the same on all three nodes.
+#   worker docker (containerd store): OCI index sha256:68128b95...; inside the k3d nodes (after
+#   `k3d image import`): image ID (config digest) sha256:997d8dbe..., the same on all three nodes.
 # Rebuild: scripts/24-test-image.sh (FROM the python base pinned below, pip pins SENDER_PIP in
 # versions.lock; the full pip freeze is out/sender-pip-freeze.txt). Layer diff_ids 1-4 equal the
 # python base below; 5 = pip layer sha256:6cc5d8d8..., 6 = probe.py sha256:f836abe0... . A rebuild
 # without the buildkit cache gives a new image ID (layer timestamps, unpinned transitive pip
 # deps), so check_digests.sh fails until these two lines are updated: that is the rebuild check.
-docker.io/trackb/otlp-sender                                    0.2.0                   sha256:f3026fba3781eedaa1d9e8c84978fd2576a194e39ccbd97d54c5e562968843ae  k3d-node-image  crictl inspecti in k3d-trackb-server-0/-agent-0/-agent-1 (no repoDigests: local import)
-docker.io/trackb/otlp-sender                                    0.2.0                   sha256:5b5a5c26e9ba5cda9cc59fb657ab0467c4f86377a0170506d316e64181ff34a1  docker-host     docker image inspect .Descriptor (local OCI index, not a registry digest)
+docker.io/trackb/otlp-sender                                    0.2.0                   sha256:997d8dbee89b118204e6f0273b7bd770afe5a61194157f668b41973609d15ee5  k3d-node-image  crictl inspecti in k3d-trackb-server-0/-agent-0/-agent-1 (no repoDigests: local import)
+docker.io/trackb/otlp-sender                                    0.2.0                   sha256:68128b95630e84605e45ac899f4431ff56a330c8ad482cff65468b88a2aff999  docker-host     docker image inspect .Descriptor (local OCI index, not a registry digest)
 
 # python base of the test image (SENDER_BASE_IMAGE); pinned by scripts/24-test-image.sh from this line.
 # The tag is no longer in the worker's docker (pruned), so the digest is today's registry index
