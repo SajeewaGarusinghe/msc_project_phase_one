@@ -364,21 +364,55 @@ def _decide_core(results: dict[int, dict[str, float | None]], ranges: dict[str, 
         steps = [w for w in ladder if w < committed]
     else:
         steps = [w for w in ladder if w != committed]
+    # K51 (fixed 2026-12-13). The walk may stop early, so the steps it VISITED are the only ones it
+    # has evidence about: `inside_steps` ranges over `walked`, never over all of `steps`. Ranging
+    # over all of them let a step beyond the stop win a verdict whose rule string claims minimality
+    # the walk never established -- and suppressed the `pending` that a hole below it should raise.
+    walked: list[int] = []
+    stopped_on = None
     for w in steps:
         if not done(w):
             return {**base, "status": "pending", "workers": None, "next_probe": w, "direction": direction,
-                    "disclose": False, "rule": f"committed dose outside; probe the ladder {direction}"}
+                    "disclose": False, "walked": list(walked), "walked_labels": [lab(x) for x in walked],
+                    "skipped": [], "stopped_on": None,
+                    "rule": f"committed dose outside; probe the ladder {direction}"}
+        walked.append(w)
         if direction == "up" and ok(w):
+            stopped_on = "inside"
             break
         if direction == "up" and "above" in pos[w].values():
+            stopped_on = "above"
             break
-    inside_steps = sorted(w for w in steps if w in pos and done(w) and ok(w))
+    skipped = [w for w in steps if w not in walked]
+    walk = {"walked": list(walked), "walked_labels": [lab(w) for w in walked],
+            "skipped": skipped, "stopped_on": stopped_on}
+
+    # Stopping on "above" asserts that no larger step can be inside, which is monotonicity. A larger
+    # step already probed and inside on both says otherwise: the assumption the stop rests on is
+    # false here, or the ladder was probed out of order (DOSE_PROBE_OVERRIDE). Either way the data
+    # cannot support a verdict, and quietly disclosing the committed dose would bury the evidence.
+    contradicts = sorted(w for w in skipped if done(w) and ok(w)) if stopped_on == "above" else []
+    if contradicts:
+        return {**base, **walk, "status": "needs_review", "workers": None, "next_probe": None,
+                "direction": direction, "disclose": False,
+                "rule": (f"the walk stopped at {lab(walked[-1])} because a service was above its range, "
+                         f"but {', '.join(lab(w) for w in contradicts)} is already probed and inside on "
+                         "both: the monotonicity the stop assumes does not hold here, review")}
+
+    inside_steps = sorted(w for w in walked if ok(w))
     if inside_steps:
+        # Every step smaller than the stop was walked, so the minimum over `walked` is the minimum
+        # full stop: only larger steps can be skipped, and a larger step cannot be a smaller one.
         w = inside_steps[0]
-        return {**base, "status": "final", "workers": w, "next_probe": None, "direction": direction,
+        return {**base, **walk, "status": "final", "workers": w, "next_probe": None, "direction": direction,
                 "disclose": False, "rule": f"smallest ladder {noun} inside RE2's range on both services"}
-    return {**base, "status": "final", "workers": committed, "next_probe": None, "direction": direction,
-            "disclose": True, "rule": "no ladder step inside on both services: keep the committed dose and disclose"}
+    rule = "no ladder step inside on both services: keep the committed dose and disclose"
+    if skipped:
+        rule = (f"no ladder step inside on both services up to {lab(walked[-1])}, where a service went "
+                f"above its range: keep the committed dose and disclose "
+                f"({', '.join(lab(w) for w in skipped)} unprobed, monotonicity assumed)")
+    return {**base, **walk, "status": "final", "workers": committed, "next_probe": None,
+            "direction": direction, "disclose": True, "rule": rule}
 
 
 def _with_step(d: dict) -> dict:

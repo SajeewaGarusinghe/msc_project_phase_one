@@ -139,6 +139,91 @@ def test_decide_mixed_probes_every_step_and_takes_smallest():
     assert d["workers"] == 1
 
 
+# ---- K51: the walk's stop bounds what it may claim (fixed 2026-12-13) -----------------
+
+def test_k51_counterexample_a_probed_step_past_an_above_stop_is_reviewed_not_a_verdict():
+    """The K51 counterexample itself, from the 7 Dec senior review of K44.
+
+    Up, committed w1 below on both. w2 is inside on checkout and above on currency, so the walk
+    stops there. w4 is never probed. w8 is already inside on both -- out-of-order probing, which
+    `DOSE_PROBE_OVERRIDE` permits. The old code ranged `inside_steps` over every step, so w8 won
+    and the return read *"smallest ladder worker count inside RE2's range on both services"*: false,
+    because w4 was never probed and could be smaller and inside. The stop asserts monotonicity and
+    w8 contradicts it, so there is no verdict here to give.
+    """
+    r = res(w1=(5.0, 50.0), w2=(15.0, 999.0), w8=(15.0, 150.0))
+    d = dr.decide(r, R, committed=1)
+    assert d["status"] == "needs_review"
+    assert d["workers"] is None and d["step"] is None and d["next_probe"] is None
+    assert d["direction"] == "up" and d["disclose"] is False
+    assert d["walked_labels"] == ["w2"] and d["skipped"] == [4, 8] and d["stopped_on"] == "above"
+    assert "w8" in d["rule"] and "monotonicity" in d["rule"]
+    assert "smallest" not in d["rule"]          # it never claims the minimality it cannot establish
+
+
+def test_k51_an_above_stop_with_nothing_inside_past_it_still_discloses():
+    """The same shape without the contradiction: w8 probed and NOT inside. The walk's conclusion
+    stands, so this must not become a review -- the fix has to be narrow."""
+    r = res(w1=(5.0, 50.0), w2=(15.0, 999.0), w8=(25.0, 999.0))
+    d = dr.decide(r, R, committed=1)
+    assert d["status"] == "final" and d["workers"] == 1 and d["disclose"]
+    assert d["walked_labels"] == ["w2"] and d["skipped"] == [4, 8]
+    assert "w4, w8" in d["rule"] and "monotonicity assumed" in d["rule"]
+
+
+def test_k51_the_disclose_rule_names_what_it_did_not_probe():
+    """`no ladder step inside on both services` is a claim about the whole ladder. When the walk
+    stopped early it has only seen a prefix, so the string says up to where, and on what assumption
+    the rest rests. With nothing skipped the original wording is unchanged."""
+    early = dr.decide(res(w1=(5.0, 50.0), w2=(15.0, 999.0)), R, committed=1)
+    assert early["rule"].startswith("no ladder step inside on both services up to w2")
+    assert "w4, w8" in early["rule"] and "unprobed" in early["rule"]
+    whole = dr.decide(res(w1=(1.0, 1.0), w2=(2.0, 2.0), w4=(4.0, 4.0), w8=(8.0, 8.0)), R, committed=1)
+    assert whole["skipped"] == [] and whole["stopped_on"] is None
+    assert whole["rule"] == "no ladder step inside on both services: keep the committed dose and disclose"
+
+
+def test_k51_an_inside_stop_keeps_its_wording_because_minimality_is_not_in_doubt():
+    """Stopping ON an inside step skips only LARGER steps, and a larger step cannot be a smaller
+    one, so the minimality claim is sound and the wording stays as pre-registered."""
+    d = dr.decide(res(w1=(5.0, 50.0), w2=(15.0, 150.0)), R, committed=1)
+    assert d["status"] == "final" and d["workers"] == 2 and not d["disclose"]
+    assert d["walked_labels"] == ["w2"] and d["skipped"] == [4, 8] and d["stopped_on"] == "inside"
+    assert d["rule"] == "smallest ladder worker count inside RE2's range on both services"
+
+
+def test_k51_a_hole_below_the_stop_is_still_pending():
+    """The walk returns `pending` at the first step it has not probed, whatever is probed above it:
+    the one thing the old code got right here, kept."""
+    d = dr.decide(res(w1=(5.0, 50.0), w8=(15.0, 150.0)), R, committed=1)
+    assert d["status"] == "pending" and d["next_probe"] == 2
+    assert d["walked_labels"] == [] and d["stopped_on"] is None
+
+
+def test_k51_every_walking_return_reports_the_walk():
+    """`walked`, `skipped` and `stopped_on` are on every return the ladder loop can produce, so a
+    decision artefact records what the verdict rests on and not only the verdict."""
+    for d in (dr.decide(res(w1=(5.0, 50.0), w8=(15.0, 150.0)), R, committed=1),      # pending
+              dr.decide(res(w1=(5.0, 50.0), w2=(15.0, 150.0)), R, committed=1),      # final, inside
+              dr.decide(res(w1=(5.0, 50.0), w2=(15.0, 999.0)), R, committed=1),      # final, disclose
+              dr.decide(res(w1=(5.0, 50.0), w2=(15.0, 999.0), w8=(15.0, 150.0)),     # needs_review
+                        R, committed=1)):
+        assert set(("walked", "walked_labels", "skipped", "stopped_on")) <= set(d)
+        assert d["walked"] == [int(x[1:]) for x in d["walked_labels"]]
+
+
+def test_k51_down_and_both_probe_every_step_so_nothing_is_ever_skipped():
+    """The stop is an up-direction economy. Down and both have no stop, so the prefix is the whole
+    ladder -- which is why the fix cannot move the cpu, disk and socket decisions, all of them
+    `both`."""
+    down = dr.decide(res(w2=(30.0, 300.0), w1=(15.0, 150.0)), R, committed=2)
+    both = dr.decide(res(w2=(30.0, 50.0), w1=(15.0, 150.0), w4=(15.0, 150.0), w8=(1.0, 1.0)),
+                     R, committed=2)
+    assert down["direction"] == "down" and down["skipped"] == [] and down["stopped_on"] is None
+    assert both["direction"] == "both" and both["skipped"] == [] and both["stopped_on"] is None
+    assert down["workers"] == 1 and both["workers"] == 1
+
+
 def test_decide_invalid_twice_vs_pending():
     # R4: a service not yet probed at a step is pending; invalid twice is a done, not-inside step
     d = dr.decide({2: {"checkoutservice": 15.0}}, R, committed=2)
