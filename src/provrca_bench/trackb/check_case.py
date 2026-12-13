@@ -1,6 +1,13 @@
 """Check that a converted Track B case loads and has RE2-OB's shape (increment 3).
 
 * every file of the RE2 layout is there; row counts and time ranges;
+* **no record starts outside the case's own window** (K40, decided 13 Dec 2026): every
+  ``logs.csv`` ``timestamp`` and every ``traces.csv`` ``startTime`` lies in
+  ``[min(metrics.time), max(metrics.time)]``. The three ranges were printed in every case file
+  from the beginning and never compared, which is how 4.23 % of log rows and 3.89 % of spans from
+  outside the window survived into accepted cases; this check is the comparison. It reads
+  ``timestamp`` and ``startTime``, never ``time``, which is RE2 wall-clock text and Track B epoch
+  seconds (``contracts``);
 * span ids unique; every span and log line has a sender; every span's sender is a mapped
   deployment (no UNATTRIBUTED, no attacker-pod) and is entitled to the span's claim under the
   closed Track B sender map (a clean capture has 0 ATTR_MISMATCH);
@@ -23,6 +30,7 @@ import pandas as pd
 
 from provrca_bench.provrca import attribution as attr
 from provrca_bench.trackb.g1 import load_sender_map
+from provrca_bench.trackb import window as win
 
 REPO = Path(__file__).resolve().parents[3]
 HEADERS = REPO / "trackb" / "prometheus" / "re2-ob-headers"
@@ -133,13 +141,17 @@ def check(case_dir) -> dict:
     res["traces"] = {"by_sender": t.sender.value_counts().to_dict(),
                      "by_service": t.serviceName.value_counts().to_dict(),
                      "time_range": [int(t.time.min()), int(t.time.max())],
+                     "startTime_range_us": [int(t.startTime.astype("int64").min()),
+                                            int(t.startTime.astype("int64").max())],
                      "attr_rejections": int((why != attr.ACCEPTED).sum())}
-    lg = pd.read_csv(case / "logs.csv", usecols=["time", "container_name", "sender"],
+    lg = pd.read_csv(case / "logs.csv", usecols=["time", "timestamp", "container_name", "sender"],
                      keep_default_na=False, low_memory=False)
     ck["every_log_line_has_sender"] = bool((lg.sender.astype(str) != "").all())
     ck["log_sender_is_stream_container"] = bool((lg.sender == lg.container_name).all())
     res["logs"] = {"by_container": lg.container_name.value_counts().to_dict(),
-                   "time_range": [int(lg.time.min()), int(lg.time.max())]}
+                   "time_range": [int(lg.time.min()), int(lg.time.max())],
+                   "timestamp_range_ns": [int(lg.timestamp.astype("int64").min()),
+                                          int(lg.timestamp.astype("int64").max())]}
 
     se = case / "log_stream_errors.json"       # absent on cases exported before 29 Nov 13:30
     if se.exists():
@@ -149,6 +161,22 @@ def check(case_dir) -> dict:
     m = pd.read_csv(case / "metrics.csv", usecols=["time"])
     s = pd.read_csv(case / "simple_metrics.csv")
     res["metrics_time_range"] = [int(m.time.min()), int(m.time.max())]
+    # K40: the window is the metrics extent, which equals the capture's window.json exactly
+    w = win.Window(int(m.time.min()), int(m.time.max()))
+    ts_ns, st_us = lg.timestamp.astype("int64"), t.startTime.astype("int64")
+    res["window_check"] = {
+        "window": w.as_dict(),
+        "trimmed_at_export": win.is_trimmed(case),
+        "logs.csv": {"field": "timestamp", "unit": "nanoseconds",
+                     "before_start": int((ts_ns < w.start_ns).sum()),
+                     "after_end": int((ts_ns > w.end_ns).sum())},
+        "traces.csv": {"field": "startTime", "unit": "microseconds",
+                       "before_start": int((st_us < w.start_us).sum()),
+                       "after_end": int((st_us > w.end_us).sum())}}
+    res["window_check"]["out_of_window_records"] = sum(
+        res["window_check"][k][s] for k in ("logs.csv", "traces.csv")
+        for s in ("before_start", "after_end"))
+    ck["no_record_starts_outside_the_window"] = res["window_check"]["out_of_window_records"] == 0
     res["simple_nan_fraction"] = round(float(s.drop(columns="time").isna().mean().mean()), 4)
     ck["metrics_cover_inject_time_both_sides"] = int(m.time.min()) <= inject - 600 and int(m.time.max()) >= inject + 600
     res["columns_vs_re2"] = {

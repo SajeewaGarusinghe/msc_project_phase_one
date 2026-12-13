@@ -13,7 +13,13 @@ generated, and the attempt count (retries). Istio's access log is turned on in `
 * ``direction`` -- ``inbound`` / ``outbound`` for access entries (``upstream_cluster`` prefix);
 * ``access`` -- the access-log object exactly as Envoy wrote it, or ``message`` for other lines.
 
-  python -m provrca_bench.trackb.envoylogs RAW_DIR OUT.jsonl  -> JSON summary on stdout
+Given a window (K40, decided 13 Dec 2026) a line is kept only if its kubelet timestamp lies in the
+closed ``[start, end]``, as in ``kubelogs``. This artefact is not an RE2 modality, so comparability
+does not require it; it is bounded because ``grpc_codes`` is already given ``--start``/``--end``, and
+an unbounded access log would disagree with the gRPC tally about the case's extent -- in the one
+artefact the G2 / K20 evidence uses to cross-check the trace side.
+
+  python -m provrca_bench.trackb.envoylogs RAW_DIR OUT.jsonl [START END]  -> JSON summary on stdout
 """
 from __future__ import annotations
 
@@ -23,6 +29,7 @@ from collections import Counter
 from pathlib import Path
 
 from provrca_bench.trackb.kubelogs import deployment_of, is_stream_error, parse_line
+from provrca_bench.trackb.window import Window, rfc3339_to_ns
 
 PROXY_CONTAINER = "istio-proxy"
 
@@ -46,10 +53,13 @@ def parse_message(msg: str) -> dict:
     return {"kind": "other", "message": msg}
 
 
-def convert(raw_dir: str | Path, out: str | Path) -> dict:
+def convert(raw_dir: str | Path, out: str | Path, window: Window | None = None) -> dict:
     raw_dir = Path(raw_dir)
     pods = {p["metadata"]["name"]: p for p in json.loads((raw_dir / "pods.json").read_text())["items"]}
     lines, kinds, unknown_pods = Counter(), Counter(), []
+    trim = {"field": "time", "unit": "nanoseconds", "unit_per_second": 1_000_000_000,
+            "input": 0, "kept": 0, "dropped_before_start": 0, "dropped_after_end": 0,
+            "max_before_start_s": 0.0, "max_after_end_s": 0.0, "unparsable_timestamp_kept": 0}
     with open(out, "w") as f:
         for path in sorted((raw_dir / "logs").glob(f"*__{PROXY_CONTAINER}.log")):
             pod = path.stem.partition("__")[0]
@@ -61,13 +71,41 @@ def convert(raw_dir: str | Path, out: str | Path) -> dict:
                 if not raw.strip() or is_stream_error(raw):
                     continue
                 ts, msg = parse_line(raw)
+                if window is not None:
+                    trim["input"] += 1
+                    try:
+                        t = rfc3339_to_ns(ts)
+                    except ValueError:
+                        trim["unparsable_timestamp_kept"] += 1
+                        trim["kept"] += 1
+                        t = None
+                    if t is not None:
+                        if t < window.start_ns:
+                            trim["dropped_before_start"] += 1
+                            trim["max_before_start_s"] = max(
+                                trim["max_before_start_s"], round((window.start_ns - t) / 1e9, 3))
+                            continue
+                        if t > window.end_ns:
+                            trim["dropped_after_end"] += 1
+                            trim["max_after_end_s"] = max(
+                                trim["max_after_end_s"], round((t - window.end_ns) / 1e9, 3))
+                            continue
+                        trim["kept"] += 1
                 rec = {"time": ts, "pod": pod, "workload": dep, **parse_message(msg)}
                 f.write(json.dumps(rec) + "\n")
                 lines[dep] += 1
                 kinds[rec["kind"]] += 1
-    return {"lines_by_workload": dict(lines), "lines_by_kind": dict(kinds),
-            "pods_without_owner": unknown_pods}
+    res = {"lines_by_workload": dict(lines), "lines_by_kind": dict(kinds),
+           "pods_without_owner": unknown_pods}
+    if window is not None:
+        got = trim["kept"] + trim["dropped_before_start"] + trim["dropped_after_end"]
+        if got != trim["input"]:
+            raise AssertionError(f"window trim accounting does not close: {got} != {trim['input']}")
+        res["window"] = window.as_dict()
+        res["window_trim"] = trim
+    return res
 
 
 if __name__ == "__main__":
-    print(json.dumps(convert(sys.argv[1], sys.argv[2]), indent=1))
+    w = Window(int(sys.argv[3]), int(sys.argv[4])) if len(sys.argv) > 4 else None
+    print(json.dumps(convert(sys.argv[1], sys.argv[2], w), indent=1))

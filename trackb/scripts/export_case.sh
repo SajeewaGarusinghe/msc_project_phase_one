@@ -130,14 +130,29 @@ if [ "$FAULT_JSON" != null ]; then
 fi
 log "traces"
 "$CONVERT" traces "$RAW/otlp-traces.jsonl" --out "$CASE"
+# K40 (decided 13 Dec 2026): bound the case to its own window, on both boundaries. The capture runs
+# to END+10 and re-reads every log stream post hoc with no end bound, and the trace converter is
+# given no window at all, so an untrimmed case carried 4.23 % of its log rows and 3.89 % of its
+# spans from outside the window while RE2-OB's released cases carry none. A record is kept iff its
+# START is in the closed [START, END]: logs on `timestamp` (ns), spans on `startTime` (us), exactly,
+# not on the whole second. Counted into CASE/window_trim.json below; derive runs after the trim, so
+# logts/tracets are built from bounded inputs (their VALUES move too -- the latency baseline is
+# re-fitted; 09-results/p5/2026-12-13-k40-decision/).
+log "window trim: traces -> [$START, $END]"
+"$PY" - "$CASE/traces.csv" "$START" "$END" > "$RAW/window-trim-traces.json" <<'PYEOF'
+import json, sys
+from provrca_bench.trackb.window import Window, trim_traces_csv
+print(json.dumps(trim_traces_csv(sys.argv[1], Window(int(sys.argv[2]), int(sys.argv[3])))))
+PYEOF
+cat "$RAW/window-trim-traces.json"
 log "logs"
-"$PY" -m provrca_bench.trackb.kubelogs "$RAW" "$RAW/logs.jsonl" > "$RAW/kubelogs.json"
+"$PY" -m provrca_bench.trackb.kubelogs "$RAW" "$RAW/logs.jsonl" "$START" "$END" > "$RAW/kubelogs.json"
 # stream errors (a follow that ended early) make the case incomplete: check_case fails on them
 "$PY" -m provrca_bench.trackb.kubelogs --stream-errors "$RAW" > "$CASE/log_stream_errors.json"
 "$CONVERT" logs "$RAW/logs.jsonl" --field timestamp=timestamp --field container=container \
   --field message=message --field level=level --field req_path=req_path --out "$CASE"
 log "istio-proxy streams -> a separate artefact (never logs.csv; increment 5, G2 / K20)"
-"$PY" -m provrca_bench.trackb.envoylogs "$RAW" "$CASE/istio-proxy-access.jsonl" > "$RAW/envoylogs.json"
+"$PY" -m provrca_bench.trackb.envoylogs "$RAW" "$CASE/istio-proxy-access.jsonl" "$START" "$END" > "$RAW/envoylogs.json"
 log "sender"
 "$PY" -m provrca_bench.trackb.add_sender "$CASE" "$RAW/otlp-traces.jsonl" --logs > "$RAW/add_sender.json"
 cat "$RAW/add_sender.json"
@@ -152,6 +167,29 @@ d = json.load(open(p))
 d["trackb_block_devices"] = {"lsblk_host": lsblk.splitlines(), "proc_partitions_node": parts.splitlines(), "node": node}
 json.dump(d, open(p, "w"), indent=1)
 PY
+# K40: what the trim removed, in the case, so a trim that removed nothing is distinguishable from a
+# capture that never overran. Its presence is also what tells G1-T4 to filter its live side (R3-style
+# marker, written before check_case so the check can read it).
+log "window_trim.json"
+"$PY" - "$CASE" "$RAW" "$START" "$END" > /dev/null <<'PYEOF'
+import json, pathlib, sys
+case, raw = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+start, end = int(sys.argv[3]), int(sys.argv[4])
+rows = lambda p: max(sum(1 for _ in open(p)) - 1, 0)
+out = {"k40": "window trim at export, decided 2026-12-13; 09-results/p5/2026-12-13-k40-decision/",
+       "window": {"start": start, "end": end, "seconds": end - start},
+       "predicate": "a record is kept iff its START is in the closed window; exact, not whole-second",
+       "traces.csv": json.loads((raw / "window-trim-traces.json").read_text()),
+       "logs.csv": json.loads((raw / "kubelogs.json").read_text()).get("window_trim"),
+       "istio-proxy-access.jsonl": json.loads((raw / "envoylogs.json").read_text()).get("window_trim"),
+       "derived_rows": {f: rows(case / f) for f in ("logts.csv", "tracets_lat.csv", "tracets_err.csv")
+                        if (case / f).exists()}}
+for k in ("traces.csv", "logs.csv", "istio-proxy-access.jsonl"):
+    c = out[k]
+    if c and c["kept"] + c["dropped_before_start"] + c["dropped_after_end"] != c["input"]:
+        sys.exit(f"window_trim accounting does not close for {k}")
+(case / "window_trim.json").write_text(json.dumps(out, indent=1))
+PYEOF
 log "writer table (B.10 style)"
 "$PY" -m provrca_bench.trackb.writer_table --case "$CASE" --prom-url "http://127.0.0.1:$PORT" \
   --start "$START" --end "$END" --out "$RAW/writer-table" > "$RAW/writer-table.log"

@@ -12,13 +12,20 @@ dependencies = [
     "rcaeval==1.12.0",
     "pydantic>=2.9,<3",
     "pandas>=2.2",
+    # `rcaeval-convert derive` imports drain3 to mine the log templates behind logts.csv, and derive
+    # is on the Track B EXPORT path (export_case.sh), not only the agent path -- so it is a core
+    # dependency. It was listed only under the `agent` extra until 13 Dec 2026, which meant the
+    # documented rebuild (`uv sync --extra dev`, track-b-rebuild.md) produced a venv that could not
+    # export a case: `rcaeval-convert derive` raised ImportError at the first one. Found on
+    # msc-vm-2 while implementing the K40 trim (K54).
+    "drain3==0.9.11",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-cov>=5", "scikit-learn>=1.4", "networkx", "requests", "tqdm"]
 # the arm process (P4): LiteLLM pinned to the version G0 measured fix_tool_specs against; the rest
 # is what RCAEval's toolkit and derive import at run time (its own extras pull in torch etc.)
-agent = ["litellm==1.108.3", "scikit-learn==1.9.1", "drain3==0.9.11", "mcp==2.3.0", "networkx", "requests", "tqdm"]  # dev extra minus pytest, plus model client (litellm imports mcp), derive
+agent = ["litellm==1.108.3", "scikit-learn==1.9.1", "mcp==2.3.0", "networkx", "requests", "tqdm"]  # dev extra minus pytest, plus model client (litellm imports mcp); drain3 is a core dependency (derive)
 
 [build-system]
 requires = ["hatchling"]
