@@ -607,3 +607,25 @@ any probe) and "Incident validity rules for Track B".
 - **Probe order is cpu → socket → disk → mem** (decisions log 4 Dec): `capture_incident.sh` has never run
   end to end against a real fault, and cpu is the only type with a quantitative pre-registered prediction,
   so a tooling fault is unambiguous there.
+
+## The decided dose, before increment 7 (14 Dec; decisions log 14 Dec)
+
+- A dose the campaign **decided** is a different fact from the dose it **committed** to before
+  probing, and the tooling held only the second. `COMMITTED_STEP` and the ranges file's
+  `committed_step` are the walk's base in every campaign artefact; the decisions were cpu **w2**,
+  disk **w1**, socket **w2** and mem **s212MB**. Three agree with their committed step. **Mem does
+  not** (64MB committed), and `capture_incident.sh` defaulted to the committed value, so every
+  increment-7 mem incident would have run at the pre-probe dose with nothing in the record saying
+  which dose it was. Found by reading the dose path before the first capture, not by a failure.
+- **Added, not overwritten:** `DECIDED_STEP` / `DECIDED_SOURCE` in `dose_rule.py` (each entry naming
+  its decision's date and `09-results/` folder), `step --type T --decided`, and `decided_step` /
+  `decided_source` in `trackb/chaos/re2-dev-dose-ranges.json` beside `committed_step`. An
+  import-time check refuses a decided step that is off its own closed ladder.
+- `capture_incident.sh` with no `--workers/--size` now runs at the **decided** step, fills the chaos
+  template with the effective size (the template's own `64MB` would otherwise run), and records
+  `workers_decided`, `size_decided` and `dose_source` (`decided` | `explicit` | `none`) in
+  `stress-plan.json`. For a worker type whose template disagrees with the decision it **exits 2**
+  rather than picking one.
+- **A probe cannot take the new default:** `dose_probes.sh` passes `--workers/--size` for every
+  probe (inc7 review A4), which a test now pins, so the committed-walk semantics are unchanged and
+  such a capture records `dose_source: explicit`.

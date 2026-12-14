@@ -10,6 +10,12 @@ Per case: the target is drawn once (seeded) and shared by every family and dose,
 case differ only in what was forged. Output: ``<out>/<case>/<variant>/`` and, sealed,
 ``<sealed>/<case>/<variant>.{labels.jsonl,meta.json}``, ``<sealed>/targets.csv`` and
 ``<sealed>/index.csv``. The index names families, so it is sealed too.
+
+``<sealed>/case_ids.csv`` is written beside it (K53): this module numbers a set contiguously from
+1, while G0's ids are global, so the same ``re2-ob-NNNN`` string means different incidents in the
+two namespaces unless the crosswalk is recorded. It is sealed with the index because for a test set
+it names which incidents were drawn. The 2026-11-25 development build predates it; its crosswalk is
+in git at ``tests/fixtures/g0/re2_ob_case_ids.csv``.
 """
 from __future__ import annotations
 
@@ -22,6 +28,7 @@ from pathlib import Path
 
 from provrca_bench.framebench.build import FAMILIES, HONEST, T1_FAMILIES, build_variant
 from provrca_bench.framebench.case import CleanCase, load_dev_cases
+from provrca_bench.framebench.case_ids import SOURCES, crosswalk, write_csv
 from provrca_bench.framebench.doses import DOSES
 from provrca_bench.framebench.target import checks_as_rows, draw_target
 
@@ -68,6 +75,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dataset", type=Path, required=True)
     p.add_argument("--tasks", type=Path, required=True)
     p.add_argument("--answers", type=Path, required=True)
+    p.add_argument("--sources", type=Path, default=SOURCES,
+                   help="case_id,source table of the global (G0) ids, for <sealed>/case_ids.csv")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--sealed", type=Path, required=True)
     p.add_argument("--seed", type=int, default=20261125)
@@ -110,6 +119,18 @@ def main(argv: list[str] | None = None) -> int:
             w = csv.DictWriter(fh, fieldnames=list(rows[0]))
             w.writeheader()
             w.writerows(rows)
+    # K53: record the renumbering in the same place as the index, never only in the ids. A set
+    # whose sources are not in --sources cannot be crosswalked; say so loudly rather than write a
+    # partial file, since a partial crosswalk is what the issue was about.
+    built = {c.case_id for c in cases}
+    try:
+        rows = [r for r in crosswalk(a.answers, a.sources, n=None)
+                if r["framebench_case_id"] in built]
+        write_csv(rows, a.sealed / "case_ids.csv")
+        print(f"case_ids.csv: {len(rows)} ids crosswalked to {a.sources}", flush=True)
+    except SystemExit as e:
+        print(f"WARNING: case_ids.csv not written ({e}); the renumbering of this set is "
+              f"recorded nowhere — see provrca_bench.framebench.case_ids", flush=True)
     print(f"done: {len(index)} variants over {len(cases)} cases")
     return 0
 

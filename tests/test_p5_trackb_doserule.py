@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -934,3 +935,65 @@ def test_decision_reaches_decide_with_the_cases_the_shell_found(tmp_path):
     assert "probe root" in (r.stderr + r.stdout), (
         "decision() reached `decide` with no case paths at all: the mapfile/\"${CS[@]}\" wiring is "
         f"broken, which is K43's signature\nrc={r.returncode}\n{r.stdout[:400]}\n{r.stderr[:400]}")
+
+
+# ---- the decided dose, before increment 7 (14 Dec) ----------------------------------------------
+# The campaign's DECIDED step is not its committed step. Three types agree; mem does not, and the
+# capture script defaulted to the committed one, so an increment-7 mem incident would have run at
+# 64MB with nothing in the record saying which dose it was.
+
+@pytest.mark.parametrize("fault,step", [("cpu", 2), ("disk", 1), ("socket", 2), ("mem", 212_000_000)])
+def test_decided_step_is_the_campaigns_decision(fault, step):
+    assert dr.decided_step(fault) == step
+    out = subprocess.run([sys.executable, "-m", "provrca_bench.trackb.dose_rule",
+                          "step", "--type", fault, "--decided"], capture_output=True, text=True)
+    assert out.returncode == 0 and out.stdout.strip() == str(step), out
+
+
+def test_the_committed_step_is_left_alone():
+    """`committed` is the pre-probe dose and the walk's base in every campaign artefact. Overwriting
+    it with the decision would have made the dose campaign's own record unreadable."""
+    assert dr.COMMITTED_STEP["mem"] == 64_000_000
+    assert dr.decided_step("mem") != dr.COMMITTED_STEP["mem"]
+    for t in ("cpu", "disk", "socket"):
+        assert dr.decided_step(t) == dr.COMMITTED_STEP[t]
+
+
+@pytest.mark.parametrize("fault", ["cpu", "mem", "disk", "socket"])
+def test_every_decided_step_is_on_its_own_ladder(fault):
+    assert dr.on_ladder(fault, dr.decided_step(fault))
+
+
+def test_every_decided_step_has_its_decision_recorded():
+    assert set(dr.DECIDED_SOURCE) == set(dr.DECIDED_STEP)
+    for t, src in dr.DECIDED_SOURCE.items():
+        assert "decisions log" in src and "09-results/p5/" in src, (t, src)
+
+
+def test_the_ranges_file_carries_the_decision_beside_the_commitment():
+    d = json.loads((dr.TEMPLATES.parent / "re2-dev-dose-ranges.json").read_text())
+    assert d["decided_step"] == {k: int(v) for k, v in dr.DECIDED_STEP.items()}
+    assert d["committed_step"]["mem"] == 64000000
+    assert set(d["decided_source"]) == set(dr.DECIDED_STEP)
+
+
+def test_dose_probes_always_passes_its_step_so_the_new_default_cannot_reach_a_probe():
+    """The capture script now defaults to the decided step. A probe must never take that default:
+    its step comes from the decision (inc7 review A4), and dose_probes.sh passes it explicitly."""
+    s = (ROOT / "trackb" / "scripts" / "dose_probes.sh").read_text()
+    assert 'STEP_OPT=(--size "$WLAB_PLAIN")' in s and 'STEP_OPT=(--workers "$W")' in s
+    calls = [l for l in s.splitlines() if '"$S/capture_incident.sh"' in l
+             and not l.lstrip().startswith("#")]
+    assert calls, "dose_probes.sh no longer calls capture_incident.sh: this test must be updated"
+    for line in calls:
+        assert '"${STEP_OPT[@]}"' in line, line
+
+
+def test_the_capture_script_defaults_to_the_decided_dose_and_records_where_it_came_from():
+    s = (ROOT / "trackb" / "scripts" / "capture_incident.sh").read_text()
+    assert "--decided" in s and '"dose_source": "$DOSE_SOURCE"' in s
+    # the template fill must receive the effective size, or the template's own 64MB would run
+    assert '${SIZE_FILL:+--size "$SIZE_FILL"}' in s
+    assert 'SIZE_EFFECTIVE=$(if [ -n "$SIZE" ]' in s and 'else echo "$SIZE_DECIDED"' in s
+    # and a worker type whose template disagrees with its decision must refuse, not pick one
+    assert "refusing rather than silently running one of them" in s

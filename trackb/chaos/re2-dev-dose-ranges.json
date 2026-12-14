@@ -36,6 +36,18 @@
   "socket": 2,
   "mem": 64000000
  },
+ "decided_step": {
+  "cpu": 2,
+  "disk": 1,
+  "socket": 2,
+  "mem": 212000000
+ },
+ "decided_source": {
+  "cpu": "decisions log 2026-12-05; 09-results/p5/2026-12-05-cpu-dose-probes/",
+  "socket": "decisions log 2026-12-06; 09-results/p5/2026-12-06-dose-probes/",
+  "disk": "decisions log 2026-12-06; 09-results/p5/2026-12-06-dose-probes/",
+  "mem": "decisions log 2026-12-07; 09-results/p5/2026-12-07-mem-dose-probes/"
+ },
  "ladders": {
   "cpu": [
    1,

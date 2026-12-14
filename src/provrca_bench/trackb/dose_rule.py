@@ -81,6 +81,20 @@ LADDERS = {"cpu": LADDER, "disk": LADDER, "socket": LADDER,
 #: COMMITTED keeps its old meaning (the committed *worker count* of every type, mem included: its
 #: worker count stays 1) so that `template_workers` can still be checked against it for all four.
 COMMITTED_STEP = {"cpu": 2, "disk": 1, "socket": 2, "mem": 64_000_000}
+#: the step each type's dose campaign **decided**, which is what increment 7 captures at. It is a
+#: separate fact from COMMITTED_STEP, which is the dose the plan committed to *before* probing and
+#: stays as the walk's base in every campaign artefact. Three types' decisions landed on their
+#: committed step; mem's did not, and reading the committed value as the decision would have run
+#: every increment-7 mem incident at 64MB (decisions log 2026-12-05 cpu, 2026-12-06 socket and disk,
+#: 2026-12-07 mem; 09-results/p5/2026-12-05-cpu-dose-probes/, 2026-12-06-dose-probes/,
+#: 2026-12-07-mem-dose-probes/).
+DECIDED_STEP = {"cpu": 2, "disk": 1, "socket": 2, "mem": 212_000_000}
+DECIDED_SOURCE = {
+    "cpu": "decisions log 2026-12-05; 09-results/p5/2026-12-05-cpu-dose-probes/",
+    "socket": "decisions log 2026-12-06; 09-results/p5/2026-12-06-dose-probes/",
+    "disk": "decisions log 2026-12-06; 09-results/p5/2026-12-06-dose-probes/",
+    "mem": "decisions log 2026-12-07; 09-results/p5/2026-12-07-mem-dose-probes/",
+}
 _SIZE_UNITS = {"KB": 10 ** 3, "MB": 10 ** 6, "GB": 10 ** 9}
 _SIZE_RE = re.compile(r"^(?P<n>[1-9]\d*)(?P<u>KB|MB|GB)$")
 
@@ -133,6 +147,20 @@ def parse_size(text: str) -> int:
         raise ValueError(f"size {text!r} is not canonical for {n} B (expected {format_size(n)!r}): "
                          f"two labels for one step would split the ledger")
     return n
+
+
+for _t, _s in DECIDED_STEP.items():
+    if _s not in LADDERS[_t]:  # a decided dose off the closed ladder would be unrunnable anyway
+        raise AssertionError(f"decided {_t} step {_s} is not on its ladder {LADDERS[_t]}")
+del _t, _s
+
+
+def decided_step(ftype: str) -> int:
+    """the step the dose campaign decided for this type: what increment 7 captures at.
+
+    Not ``COMMITTED_STEP``: that is the pre-probe dose and the walk's base. They agree for cpu, disk
+    and socket and differ for mem (64MB committed, 212MB decided)."""
+    return DECIDED_STEP[ftype]
 
 
 def on_ladder(ftype: str, step: int) -> bool:
@@ -731,7 +759,9 @@ def main(argv=None):
     a6.add_argument("--parse", help="a step label (w2, s64MB) -> the step")
     a6.add_argument("--parse-size", help="a size string (64MB) -> bytes; mem only")
     a6.add_argument("--check", help="exit 0 if the step is on the type's ladder, 2 if not")
-    a6.add_argument("--committed", action="store_true", help="the committed step")
+    a6.add_argument("--committed", action="store_true", help="the committed step (pre-probe)")
+    a6.add_argument("--decided", action="store_true",
+                    help="the step the dose campaign decided: what increment 7 captures at")
     a6.add_argument("--ladder", action="store_true", help="the type's ladder, one step per line")
     a6.add_argument("--kind", action="store_true", help="'workers' or 'size'")
     a6.add_argument("--label-of", nargs=2, metavar=("SERVICE", "STEP"), help="the full probe label")
@@ -743,6 +773,8 @@ def main(argv=None):
             print(STEP_KIND[t]); return
         if a.committed:
             print(COMMITTED_STEP[t]); return
+        if a.decided:
+            print(decided_step(t)); return
         if a.ladder:
             print("\n".join(str(x) for x in LADDERS[t])); return
         if a.glob:
@@ -767,7 +799,7 @@ def main(argv=None):
         if a.format is not None:
             print(format_step(t, int(a.format))); return
         raise SystemExit("step: give one of --format, --parse, --parse-size, --check, --committed, "
-                         "--ladder, --kind, --label-of, --glob")
+                         "--decided, --ladder, --kind, --label-of, --glob")
     if a.cmd == "template":
         print(fill_template(a.fault, (TEMPLATES / f"{a.fault}.yaml").read_text(), a.name, a.target, a.duration,
                             a.workers, a.size), end="")
@@ -790,6 +822,9 @@ def main(argv=None):
                    # added 4 Dec with the mem size ladder (decisions log): the step each type walks.
                    # `committed_workers` and `ladder` keep their old meaning and values.
                    "step_kind": STEP_KIND, "committed_step": COMMITTED_STEP,
+                   # added 14 Dec, before increment 7: the step each type's campaign DECIDED, which
+                   # is a different fact from the committed one and differs for mem.
+                   "decided_step": DECIDED_STEP, "decided_source": DECIDED_SOURCE,
                    "ladders": {t: list(LADDERS[t]) for t in STRESS_TYPES},
                    "ranges": r}
             Path(a.json).write_text(json.dumps(doc, indent=1) + "\n")
