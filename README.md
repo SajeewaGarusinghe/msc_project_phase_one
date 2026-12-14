@@ -86,6 +86,13 @@ PROVRCA_HARNESS_PYTHON=~/g0_pilot/.venv/bin/python uv run pytest -q tests/test_f
 `derive` needs RCAEval's `convert` extra (drain3), which this package does not depend on, so
 `PROVRCA_HARNESS_PYTHON` names an interpreter that has it, as P1 item 4 did.
 
+**Case ids.** This generator numbers a set contiguously from 1, while G0's ids are global, so
+`re2-ob-0002` under `cases/framebench-dev` is `re2-ob-0004` under `cases/clean` — and 21 of the
+development set's ids, read as global ids, name S1 (test) incidents they are not (K53). The
+crosswalk for the development set is committed at `tests/fixtures/g0/re2_ob_case_ids.csv`, built and
+checked by `provrca_bench.framebench.case_ids`; a build now also writes `<sealed>/case_ids.csv`, and
+`--sources` names the global id table it joins against.
+
 - **Target rule:** the four checks of proposal section 12, with check (a) read as "not BARO's top
   service" (K21). It reproduces G0 step 8 exactly: 0 score mismatches over 396 candidate rows,
   3.39 eligible targets per case, and 51 callee / 71 sibling.
