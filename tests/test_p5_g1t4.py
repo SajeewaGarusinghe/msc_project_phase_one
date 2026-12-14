@@ -156,6 +156,92 @@ def test_g1_t4_equivalent_on_synthetic_stream(tmp_path):
     assert all(d["differ"] == 0 for d in res["column_diffs"].values())
 
 
+# ---- the window trim (K40, 13 Dec 2026) -----------------------------------------------
+
+def _window_of(traces_csv):
+    t = pd.read_csv(traces_csv)
+    return int(t.startTime.min() // 1_000_000), int(t.startTime.max() // 1_000_000)
+
+
+def test_g1_t4_filters_the_live_side_only_when_the_case_is_trimmed(tmp_path):
+    """A trimmed case: the live side is cut to the same window, and the gate still passes.
+
+    The trim (K40) bounds an exported case to its capture window, so the live stream has to be
+    bounded the same way or G1-T4's strict span-count equality fails by construction. The window
+    is read from the case's own ``window_trim.json`` -- not from ``trackb.window``, which this
+    reader must not import -- so this also checks the two agree on what the window was.
+    """
+    otlp = _write(tmp_path / "o.jsonl", _stream())
+    case = tmp_path / "case"
+    traces = _convert(otlp, case)
+
+    # keep every span but the last, by ending the window one microsecond before it starts
+    t = pd.read_csv(traces)
+    start_s = int(t.startTime.min() // 1_000_000)
+    last = int(t.startTime.max())
+    end_s = (last - 1) // 1_000_000
+    kept = t[(t.startTime >= start_s * 1_000_000) & (t.startTime <= end_s * 1_000_000)]
+    assert 0 < len(kept) < len(t), "fixture must drop at least one span and keep some"
+    kept.to_csv(traces, index=False)
+    (case / "window_trim.json").write_text(json.dumps(
+        {"window": {"start": start_s, "end": end_s, "seconds": end_s - start_s}}))
+
+    res = lr.g1_t4(otlp, traces)
+    f = res["live_window_filter"]
+    assert f is not None and f["window"]["start"] == start_s and f["window"]["end"] == end_s
+    assert f["input"] == len(t) and f["kept"] == len(kept)
+    assert f["kept"] + f["dropped_before_start"] + f["dropped_after_end"] == f["input"]
+    assert res["span_counts"]["otlp_spans"] == res["span_counts"]["traces_rows"] == len(kept)
+    assert res["span_counts"]["equal"] is True
+    assert res["result"] == "pass", res
+
+
+def test_g1_t4_does_not_filter_an_untrimmed_case(tmp_path):
+    """No ``window_trim.json``: neither side is filtered, so the 41 earlier cases are unaffected."""
+    otlp = _write(tmp_path / "o.jsonl", _stream())
+    traces = _convert(otlp, tmp_path / "case")
+    assert not (tmp_path / "case" / "window_trim.json").exists()
+    res = lr.g1_t4(otlp, traces)
+    assert res["live_window_filter"] is None
+    assert res["span_counts"]["otlp_spans"] == 7 and res["result"] == "pass"
+
+
+def test_g1_t4_live_only_never_filters(tmp_path):
+    """``traces=None`` has no case to read a window from, so no filter is applied."""
+    otlp = _write(tmp_path / "o.jsonl", _stream())
+    res = lr.g1_t4(otlp)
+    assert res["result"] == "live_only" and res["live_window_filter"] is None
+
+
+def test_live_reader_reads_the_window_without_importing_trackb(tmp_path):
+    """The filter is a plain comparison on the artefact: independence is what makes G1-T4 worth
+    running, so the window must not arrive by importing the module that wrote it."""
+    src = Path(lr.__file__).read_text()
+    assert "window_trim.json" in src        # the window comes from the case's own artefact
+    tree = ast.parse(src)                   # and not from an import (checked on the AST, because
+    mods = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}   # the docstring
+    mods |= {a.name for n in ast.walk(tree) for a in getattr(n, "names", [])     # names the module
+             if isinstance(n, ast.Import)}                                      # it must not use)
+    assert not any(m and m.startswith("provrca_bench.trackb") for m in mods), mods
+
+
+def test_g1_t4_window_filter_is_exact_not_whole_second(tmp_path):
+    """A span starting inside ``[end, end+1)`` is outside the window and must be dropped."""
+    otlp = _write(tmp_path / "o.jsonl", _stream())
+    case = tmp_path / "case"
+    traces = _convert(otlp, case)
+    t = pd.read_csv(traces)
+    end_s = int(t.startTime.max() // 1_000_000)        # the last span starts inside this second
+    assert int(t.startTime.max()) > end_s * 1_000_000, "fixture needs a sub-second offset"
+    t[t.startTime < end_s * 1_000_000].to_csv(traces, index=False)
+    (case / "window_trim.json").write_text(json.dumps(
+        {"window": {"start": int(t.startTime.min() // 1_000_000), "end": end_s - 1,
+                    "seconds": 1}}))
+    res = lr.g1_t4(otlp, traces)
+    assert res["live_window_filter"]["dropped_after_end"] >= 1
+    assert res["result"] == "pass", res
+
+
 def test_g1_t4_detects_a_changed_verdict_and_names_the_column(tmp_path):
     otlp = _write(tmp_path / "o.jsonl", _stream())
     traces = _convert(otlp, tmp_path / "case")

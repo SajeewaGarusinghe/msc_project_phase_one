@@ -11,7 +11,13 @@ RE2-OB has logs for are kept: no ``istio-proxy`` and no ``loadgenerator`` (RE2-O
 The body is read only for the message, level and request path (``severity``/``level``,
 ``http.req.path``), which is what RE2's ``logs.csv`` carries.
 
-  python -m provrca_bench.trackb.kubelogs RAW_DIR OUT.jsonl
+Given a window (K40, decided 13 Dec 2026), a line is kept only if its kubelet timestamp lies in the
+closed ``[start, end]``: ``kubectl logs --since-time`` bounds the left edge only, and the post-hoc
+read runs after the capture, so an unbounded stream carries up to 83 s of lines from after the
+window. The window is optional and absent means no filter, which is what the earlier captures and the
+unit tests use. See ``provrca_bench.trackb.window``.
+
+  python -m provrca_bench.trackb.kubelogs RAW_DIR OUT.jsonl [START END]
 """
 from __future__ import annotations
 
@@ -19,6 +25,8 @@ import json
 import re
 import sys
 from pathlib import Path
+
+from provrca_bench.trackb.window import Window, rfc3339_to_ns
 
 APP_CONTAINERS = {"server", "redis"}
 EXCLUDED_DEPLOYMENTS = {"loadgenerator"}
@@ -74,10 +82,14 @@ def body_fields(msg: str) -> dict:
             "req_path": b.get("http.req.path")}
 
 
-def convert(raw_dir: str | Path, out: str | Path) -> dict:
+def convert(raw_dir: str | Path, out: str | Path, window: Window | None = None) -> dict:
+    """Raw streams -> JSON Lines. With a window, lines outside it are dropped and counted (K40)."""
     raw_dir = Path(raw_dir)
     pods = {p["metadata"]["name"]: p for p in json.loads((raw_dir / "pods.json").read_text())["items"]}
     counts, skipped = {}, {}
+    trim = {"field": "timestamp", "unit": "nanoseconds", "unit_per_second": 1_000_000_000,
+            "input": 0, "kept": 0, "dropped_before_start": 0, "dropped_after_end": 0,
+            "max_before_start_s": 0.0, "max_after_end_s": 0.0, "unparsable_timestamp_kept": 0}
     with open(out, "w") as f:
         for path in sorted((raw_dir / "logs").glob("*.log")):
             pod, _, container = path.stem.partition("__")
@@ -91,16 +103,44 @@ def convert(raw_dir: str | Path, out: str | Path) -> dict:
                 if not raw.strip() or is_stream_error(raw):
                     continue
                 ts, msg = parse_line(raw)
+                if window is not None:
+                    trim["input"] += 1
+                    try:
+                        t = rfc3339_to_ns(ts)
+                    except ValueError:          # a prefix TS_RE matched but strptime cannot read
+                        trim["unparsable_timestamp_kept"] += 1
+                        trim["kept"] += 1
+                        t = None
+                    if t is not None:
+                        if t < window.start_ns:
+                            trim["dropped_before_start"] += 1
+                            trim["max_before_start_s"] = max(
+                                trim["max_before_start_s"], round((window.start_ns - t) / 1e9, 3))
+                            continue
+                        if t > window.end_ns:
+                            trim["dropped_after_end"] += 1
+                            trim["max_after_end_s"] = max(
+                                trim["max_after_end_s"], round((t - window.end_ns) / 1e9, 3))
+                            continue
+                        trim["kept"] += 1
                 rec = {"timestamp": ts, "container": name, "k8s_pod": pod,
                        "k8s_container": container, **body_fields(msg)}
                 f.write(json.dumps(rec) + "\n")
                 n += 1
             counts[name] = counts.get(name, 0) + n
-    return {"lines_by_container": counts, "skipped_streams": skipped}
+    res = {"lines_by_container": counts, "skipped_streams": skipped}
+    if window is not None:
+        got = trim["kept"] + trim["dropped_before_start"] + trim["dropped_after_end"]
+        if got != trim["input"]:
+            raise AssertionError(f"window trim accounting does not close: {got} != {trim['input']}")
+        res["window"] = window.as_dict()
+        res["window_trim"] = trim
+    return res
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--stream-errors":
         print(json.dumps(stream_errors(sys.argv[2]), indent=1))
     else:
-        print(json.dumps(convert(sys.argv[1], sys.argv[2])))
+        w = Window(int(sys.argv[3]), int(sys.argv[4])) if len(sys.argv) > 4 else None
+        print(json.dumps(convert(sys.argv[1], sys.argv[2], w)))

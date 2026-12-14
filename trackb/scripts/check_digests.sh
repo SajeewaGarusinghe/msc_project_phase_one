@@ -85,15 +85,42 @@ for fn in files:
 # ---- cluster: every pod container ---------------------------------------------------------------
 pods = json.load(open(f"{w}/pods.json"))["items"]
 seen, bad, not_started = {}, [], []
+containers = verified = 0
+
+def by_digest(digest, wheres):
+    """the lock rows that pin this exact digest (K52): identity by content, not by name"""
+    return [(r, t) for r, t, d, wh in lock if d == digest and wh in wheres]
+
 for p in pods:
     ns, name = p["metadata"]["namespace"], p["metadata"]["name"]
     st = p.get("status", {})
     for s in st.get("initContainerStatuses", []) + st.get("containerStatuses", []) + st.get("ephemeralContainerStatuses", []):
-        repo, tag, _ = norm(s["image"])
+        containers += 1
         iid = s.get("imageID", "")
         m = re.search(r"sha256:[0-9a-f]{64}", iid)
         running = m.group(0) if m else None
         where = f"{ns}/{name}/{s['name']}"
+        # K52 (fixed 2026-12-13): on this host the kubelet reports `.image` as a bare
+        # `sha256:<64hex>` for most containers -- no repo, no tag -- and `norm` turned that into the
+        # repo "docker.io/library/sha256", so `lookup` missed and the container was reported as "image
+        # not in digests.lock" and then SKIPPED, before any digest was compared. 52 of 58 containers
+        # took that path while `every_pod_image_digest_matches_lock` still read true. For such a
+        # container the identity comes from `imageID`'s registry digest, which pins the content
+        # exactly -- a stronger claim than repo:tag, not a weaker one. It still has to be in the lock.
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", s["image"].strip()):
+            if running is None:
+                not_started.append({"container": where, "image": s["image"]})
+                continue
+            rows = by_digest(running, {"cluster", "k3d-node-image"})
+            if not rows:
+                bad.append({"container": where, "image": s["image"], "imageID": iid,
+                            "problem": "digest not in digests.lock (image reported without a repo)"})
+                continue
+            r, t = rows[0]
+            seen.setdefault(f"{r}:{t}@{running}" if t else f"{r}@{running}", []).append(where)
+            verified += 1
+            continue
+        repo, tag, _ = norm(s["image"])
         locked = lookup(repo, tag, {"cluster", "k3d-node-image"})
         key = f"{repo}:{tag}" if tag else repo
         if not locked:
@@ -107,6 +134,7 @@ for p in pods:
                         "locked": sorted({d for _, d in locked}), "problem": "digest differs from digests.lock"})
             continue
         seen.setdefault(f"{key}@{running}", []).append(where)
+        verified += 1
 
 # ---- node containers ---------------------------------------------------------------------------
 node_bad, nodes = [], {}
@@ -129,6 +157,10 @@ checks = {
     "static_pinned_refs_match_lock": not static_bad,
     "every_pod_image_in_lock": not any(b["problem"] == "image not in digests.lock" for b in bad),
     "every_pod_image_digest_matches_lock": not any(b["problem"] != "image not in digests.lock" for b in bad),
+    # K52's real damage was vacuity, not noise: 52 of 58 containers were skipped before the digest
+    # comparison while the check above still read true. This one fails if any container's digest was
+    # not actually compared, so the gate cannot pass by checking nothing again.
+    "every_pod_container_digest_was_compared": containers > 0 and verified + len(not_started) == containers,
     "k3d_node_containers_match_lock": bool(nodes) and not node_bad,
     "test_image_in_every_node_matches_lock": bool(node_imgs) and all(v in want_node for v in node_imgs.values()),
     "test_image_on_docker_host_matches_lock": host_img in want_host,
@@ -136,7 +168,8 @@ checks = {
 r = {"test": "digests", "lock": os.path.relpath(lock_path, trackb), "checks": checks,
      "observed": {
          "static": {"files": len(files), "digest_refs": static_refs, "problems": static_bad},
-         "pods": len(pods), "pod_images_ok": {k: len(v) for k, v in sorted(seen.items())},
+         "pods": len(pods), "pod_containers": containers, "pod_containers_verified": verified,
+         "pod_images_ok": {k: len(v) for k, v in sorted(seen.items())},
          "pod_problems": bad, "pod_containers_not_started": not_started,
          "node_containers": nodes, "node_container_problems": node_bad,
          "test_image": {"ref": sender, "in_nodes": node_imgs, "locked_node": sorted(want_node),

@@ -493,15 +493,48 @@ def load_sender_map(path=TRACKB_SENDER_MAP) -> dict[str, str]:
 
 def g1_t4(otlp, traces=None, *, label=None, config=TRACKB_CONFIG,
           sender_map=TRACKB_SENDER_MAP, controls: bool = False) -> dict:
-    """One stream. ``traces=None``: the live side only (no converted case exists)."""
+    """One stream. ``traces=None``: the live side only (no converted case exists).
+
+    **The window (K40, 13 Dec 2026).** A case exported with the window trim carries only the records
+    that start inside its window, so the live side is restricted to the same window before anything
+    is compared. The build guide's G1-T4 is *"ProvRCA verdicts on the live span stream and on the
+    replayed case are identical for every incident"*: a claim about verdict equality per record,
+    which the filter preserves, and the strict ``len(live) == len(conv)`` assertion stays strict. A
+    case exported before the trim has no ``window_trim.json``, is not filtered on either side, and
+    behaves exactly as it did -- which is why the 41 cases of the first campaign still pass
+    unchanged.
+
+    The window is read from the **case's own** ``window_trim.json`` and applied here as a plain
+    numeric comparison, rather than by importing ``trackb.window``: this reader must import no Track
+    B helper (``test_live_reader_imports_no_converter_code``), because G1-T4 is only worth running
+    while its two sides are independent implementations. Reading the artefact is also the stronger
+    check -- if the export were to trim to one window and record another, the span counts would
+    disagree and this gate would fail, which sharing the function would hide.
+    """
     cfg, smap = Config.load(config), load_sender_map(sender_map)
     live, stats = read_otlp(otlp)
+    window_filter = None
+    if traces is not None:
+        marker = Path(traces).parent / "window_trim.json"
+        if marker.exists():
+            w = json.loads(marker.read_text())["window"]
+            lo, hi = int(w["start"]) * 1_000_000, int(w["end"]) * 1_000_000
+            t = live.startTime.astype("int64")
+            inside = (t >= lo) & (t <= hi)
+            window_filter = {"window": w, "field": "startTime", "unit": "microseconds",
+                             "input": int(len(live)), "kept": int(inside.sum()),
+                             "dropped_before_start": int((t < lo).sum()),
+                             "dropped_after_end": int((t > hi).sum())}
+            assert (window_filter["kept"] + window_filter["dropped_before_start"]
+                    + window_filter["dropped_after_end"] == window_filter["input"])
+            live = live[inside].reset_index(drop=True)
     dups = duplicate_ids(live)
     jl = judge(live, cfg, smap)
     out = {"label": label or str(otlp), "what": WORDING,
            "otlp": str(otlp), "traces": str(traces) if traces else None,
            "config": str(config), "config_sha256": cfg.sha256, "sender_map": str(sender_map),
-           "otlp_stats": stats, "live_spans_by_sender": live.sender.value_counts().to_dict(),
+           "otlp_stats": stats, "live_window_filter": window_filter,
+           "live_spans_by_sender": live.sender.value_counts().to_dict(),
            "duplicates_live": dups, "raw_diagnostics": raw_diagnostics(live, jl)}
     if traces is None:
         out.update(result="live_only", live_verdicts=_verdict_counts(jl),
