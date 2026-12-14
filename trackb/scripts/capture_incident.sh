@@ -9,6 +9,8 @@
 # export_case.sh takes inject_time from the fault check and applies the validity rules.
 #   cpu, mem      StressChaos from chaos/templates/FAULT.yaml; --workers N replaces only the
 #                 stressor's worker count (the cpu dose ladder), every other parameter as committed;
+#                 with no --workers/--size the dose is the step the campaign DECIDED, which for mem
+#                 is 212MB and not the template's committed 64MB (14 Dec, before increment 7);
 #                 --size S (mem only) replaces the memory size -- since the 2026-12-04 amendment
 #                 (inc7 review R6, measured twice: memStress `size` is the TOTAL split across
 #                 workers, not per worker) mem steps on size, not workers, and S must be on the
@@ -74,7 +76,7 @@ case $FAULT in delay|loss) need_netchaos ;; esac
 PRE=720; POST=720; FAULT_S=700
 export FAULT_TYPE=$FAULT FAULT_TARGET=$TARGET FAULT_DURATION=$FAULT_S
 STRESS_KIND=""
-WINDOW_NOTE="incident-format capture: $FAULT on $TARGET${WORKERS:+ (workers $WORKERS)}${SIZE:+ (size $SIZE)} for ${FAULT_S}s from the fault-process start${LABEL:+; label $LABEL}; see stress.json"
+WINDOW_NOTE="incident-format capture: $FAULT on $TARGET${WORKERS:+ (workers $WORKERS)}${SIZE:+ (size $SIZE)} for ${FAULT_S}s from the fault-process start${LABEL:+; label $LABEL}; dose and its source in stress.json"
 RAW=${INCIDENT_RAW:-$OUT/capture-$(date -u +%Y%m%dT%H%M%SZ)${LABEL:+-$(echo "$LABEL" | tr '/' '_')}}
 MAIN_PID=$$
 CHAOS_POLL_S=15
@@ -85,9 +87,38 @@ EFFECTIVE=${WORKERS:-$COMMITTED}
 # size is recorded the same way the worker count is: committed, effective, and whether it was overridden
 if [ "$FAULT" = mem ]; then
   SIZE_COMMITTED=$("$PY" -m provrca_bench.trackb.dose_rule step --type mem --committed)
-  SIZE_EFFECTIVE=$(if [ -n "$SIZE" ]; then "$PY" -m provrca_bench.trackb.dose_rule step --type mem --parse-size "$SIZE"; else echo "$SIZE_COMMITTED"; fi)
 else
-  SIZE_COMMITTED=null; SIZE_EFFECTIVE=null
+  SIZE_COMMITTED=null
+fi
+# A dose the campaign DECIDED is not the dose it committed to before probing. They agree for cpu,
+# disk and socket; mem decided 212MB against a committed 64MB (decisions log 7 Dec), so defaulting to
+# the committed value would have run every increment-7 mem incident at the pre-probe dose, silently
+# and with nothing in the record to say so. With no --workers/--size, a capture therefore runs at the
+# DECIDED step, and stress.json's dose_source says where the dose came from: "decided" (no flag),
+# "explicit" (--workers/--size, which is how dose_probes.sh runs every probe, the dose rule having
+# chosen the step) or "none" (delay and loss have no step).
+case $FAULT in
+  cpu|disk|socket)
+    DECIDED=$("$PY" -m provrca_bench.trackb.dose_rule step --type "$FAULT" --decided)
+    # the worker count lives in the template (cpu) or the injector's stressor string (disk, socket),
+    # so a decided step that is not the template's is a contradiction, not a default to apply
+    [ "$DECIDED" = "$COMMITTED" ] || { echo "the $FAULT template's worker count ($COMMITTED) is not the decided step ($DECIDED): refusing rather than silently running one of them" >&2; exit 2; }
+    SIZE_DECIDED=null ;;
+  mem)
+    DECIDED=$COMMITTED    # mem steps on size; its worker count stays the committed 1
+    SIZE_DECIDED=$("$PY" -m provrca_bench.trackb.dose_rule step --type mem --decided) ;;
+  *) DECIDED=null; SIZE_DECIDED=null ;;   # delay and loss have no dose step
+esac
+if [ "$FAULT" = mem ]; then
+  SIZE_EFFECTIVE=$(if [ -n "$SIZE" ]; then "$PY" -m provrca_bench.trackb.dose_rule step --type mem --parse-size "$SIZE"; else echo "$SIZE_DECIDED"; fi)
+  # what the template fill needs is the go-humanize string, not the byte count
+  SIZE_FILL=$("$PY" -m provrca_bench.trackb.dose_rule step --type mem --format "$SIZE_EFFECTIVE"); SIZE_FILL=${SIZE_FILL#s}
+else
+  SIZE_EFFECTIVE=null; SIZE_FILL=""
+fi
+if [ -n "$WORKERS" ] || [ -n "$SIZE" ]; then DOSE_SOURCE=explicit   # a probe passes its step; the dose rule chose it
+elif [ "$DECIDED" = null ]; then DOSE_SOURCE=none
+else DOSE_SOURCE=decided
 fi
 # which code produced this capture: the A7 fingerprint pins the cluster, nothing pinned the tooling
 # (size-ladder review, change 9). Dirty or detached is recorded as such rather than guessed.
@@ -121,6 +152,8 @@ json.dump({"cluster": cluster, "size": "$SIZE" or None, "kind": "incident", "fau
            "workers_override": "$WORKERS" != "",
            "size_bytes": json.loads("$SIZE_EFFECTIVE"), "size_committed": json.loads("$SIZE_COMMITTED"),
            "size_override": "$SIZE" != "",
+           "workers_decided": json.loads("$DECIDED"), "size_decided": json.loads("$SIZE_DECIDED"),
+           "dose_source": "$DOSE_SOURCE",
            "repo_commit": "$REPO_COMMIT", "repo_dirty": json.loads("$REPO_DIRTY") if "$REPO_DIRTY" in ("true", "false") else "$REPO_DIRTY",
            "label": "$LABEL" or None,
            "fault_duration_s": $FAULT_S, "pre_s": $PRE, "post_s": $POST,
@@ -132,7 +165,7 @@ PY
   stress_note plan_written
   if [ "$INJECTOR" = 0 ]; then
     "$PY" -m provrca_bench.trackb.dose_rule template --fault "$FAULT" --name "$NAME" --target "$TARGET" \
-      --duration "${FAULT_S}s" ${WORKERS:+--workers "$WORKERS"} ${SIZE:+--size "$SIZE"} > "$RAW/chaos.yaml"
+      --duration "${FAULT_S}s" ${WORKERS:+--workers "$WORKERS"} ${SIZE_FILL:+--size "$SIZE_FILL"} > "$RAW/chaos.yaml"
     stress_note chaos_manifest_written '{"manifest": "chaos.yaml"}'
   fi
 }
