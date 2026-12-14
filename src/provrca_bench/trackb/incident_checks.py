@@ -328,13 +328,29 @@ def probe_oom(url, pod: str, t0: float, t1: float, container: str = "server") ->
     return {**oom_verdict(series, t0, t1), "query": q, "window": [t0, t1]}
 
 
+def instance_identity(value) -> list:
+    """what identifies one entry of `status.instances`, whatever kind of chaos wrote it.
+
+    StressChaos records a dict per instance -- the stress-ng process, identified by its start time
+    and uid. NetworkChaos records an int (the injection generation): there is no process, the fault
+    is a tc qdisc in the pod's network namespace. Both are kept as they are, so a change in either
+    is caught; assuming the dict shape made every NetworkChaos poll raise AttributeError and, since
+    the poller writes `{"error": "poll failed"}` on any failure, made every delay and loss incident
+    invalid on a check that had never run (14 Dec, increment 7 incident 05).
+    """
+    if isinstance(value, dict):
+        return [value.get("startTime"), value.get("uid"),
+                value.get("memoryStartTime"), value.get("memoryUid")]
+    return [value]
+
+
 def chaos_sample(obj: dict, t: float) -> dict:
-    """one poll of a chaos object: the fault_check verdict and the process identities"""
+    """one poll of a chaos object: the fault_check verdict and the fault's identity"""
     from provrca_bench.trackb import fault_check as fc
     r = fc.check(obj)
     st = obj.get("status") or {}
-    ids = sorted([k, v.get("startTime"), v.get("uid"), v.get("memoryStartTime"), v.get("memoryUid")]
-                 for k, v in (st.get("instances") or {}).items())
+    inst = st.get("instances") or {}
+    ids = sorted([k, *instance_identity(v)] for k, v in inst.items()) if isinstance(inst, dict) else []
     recs = sorted([x.get("id"), x.get("phase")] for x in (st.get("experiment") or {}).get("containerRecords") or [])
     conds = {c.get("type"): c.get("status") for c in st.get("conditions") or []}
     return {"t": t, "result": r["result"], "problems": r.get("problems", []), "ids": ids, "records": recs,
