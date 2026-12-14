@@ -997,3 +997,90 @@ def test_the_capture_script_defaults_to_the_decided_dose_and_records_where_it_ca
     assert 'SIZE_EFFECTIVE=$(if [ -n "$SIZE" ]' in s and 'else echo "$SIZE_DECIDED"' in s
     # and a worker type whose template disagrees with its decision must refuse, not pick one
     assert "refusing rather than silently running one of them" in s
+
+
+# ---- NetworkChaos liveness (14 Dec; increment 7 incident 05 halted on this) ----------------------
+# status.instances is shaped by the kind of chaos that wrote it: StressChaos records a dict per
+# instance (the stress-ng process), NetworkChaos an int (the injection generation -- there is no
+# process, the fault is a tc qdisc in the pod's netns). chaos_sample assumed the dict, so every
+# NetworkChaos poll raised AttributeError; because the poller writes {"error": "poll failed"} on any
+# failure, all 46 polls of incident 05 were recorded as failures and the capture was refused as
+# invalid by a liveness check that had never actually run. Ten of increment 7's thirty incidents --
+# every delay and every loss -- would have been blocked the same way.
+
+def _netchaos_obj(generation=1, injected="True", paused="False", pod="ob/checkoutservice-7f95d6c9b5-4zhcq"):
+    """a NetworkChaos object shaped as chaos-mesh 2.8.8 writes it (from incident 05's own status)"""
+    return {"kind": "NetworkChaos", "apiVersion": "chaos-mesh.org/v1alpha1",
+            "spec": {"action": "delay", "duration": "700s", "mode": "all", "direction": "to"},
+            "status": {"conditions": [{"type": "Selected", "status": "True"},
+                                      {"type": "AllInjected", "status": injected},
+                                      {"type": "AllRecovered", "status": "False"},
+                                      {"type": "Paused", "status": paused}],
+                       "instances": {pod: generation},
+                       "experiment": {"containerRecords": [
+                           {"id": pod, "phase": "Injected", "selectorKey": ".", "injectedCount": 1,
+                            "recoveredCount": 0,
+                            "events": [{"operation": "Apply", "type": "Succeeded",
+                                        "timestamp": "2026-12-14T11:15:46Z"}]},
+                           {"id": "ob/frontend-76ccd9b766-jrhf4", "phase": "Injected",
+                            "selectorKey": ".Target", "injectedCount": 1, "recoveredCount": 0,
+                            "events": [{"operation": "Apply", "type": "Succeeded",
+                                        "timestamp": "2026-12-14T11:15:46Z"}]}]}}}
+
+
+def test_instance_identity_keeps_whatever_the_kind_wrote():
+    assert ic.instance_identity({"startTime": "2026-12-14T08:14:06Z", "uid": "306124",
+                                 "memoryStartTime": "1970-01-01T00:00:00Z"}) == \
+        ["2026-12-14T08:14:06Z", "306124", "1970-01-01T00:00:00Z", None]
+    assert ic.instance_identity(1) == [1]          # NetworkChaos: the injection generation
+    assert ic.instance_identity("x") == ["x"]      # anything else is kept, not interpreted
+
+
+def test_a_network_chaos_poll_does_not_raise():
+    """the defect itself: chaos_sample used to raise AttributeError on an int instance value"""
+    p = ic.chaos_sample(_netchaos_obj(), 1005.0)
+    assert p["ids"] == [["ob/checkoutservice-7f95d6c9b5-4zhcq", 1]]
+    assert p["all_injected"] == "True" and p["paused"] == "False"
+    assert "error" not in p
+
+
+def test_a_live_network_chaos_incident_is_valid():
+    polls = [ic.chaos_sample(_netchaos_obj(), t) for t in range(1005, 1700, 15)]
+    v = ic.chaos_liveness_verdict(polls, T0, T1)
+    assert v["valid"], v["reasons"]
+    assert v["polls"] == len(polls)
+
+
+def test_a_reinjected_network_chaos_is_still_caught():
+    """fail-closed survives the fix: a changed generation is a changed fault"""
+    polls = [ic.chaos_sample(_netchaos_obj(), t) for t in range(1005, 1700, 15)]
+    moved = polls[:20] + [ic.chaos_sample(_netchaos_obj(generation=2), 1310.0)] + polls[21:]
+    assert not ic.chaos_liveness_verdict(moved, T0, T1)["valid"]
+    gone = polls[:20] + [ic.chaos_sample(_netchaos_obj(injected="False"), 1310.0)] + polls[21:]
+    assert not ic.chaos_liveness_verdict(gone, T0, T1)["valid"]
+    paused = polls[:20] + [ic.chaos_sample(_netchaos_obj(paused="True"), 1310.0)] + polls[21:]
+    assert not ic.chaos_liveness_verdict(paused, T0, T1)["valid"]
+    repod = polls[:20] + [ic.chaos_sample(_netchaos_obj(pod="ob/checkoutservice-other"), 1310.0)] + polls[21:]
+    assert not ic.chaos_liveness_verdict(repod, T0, T1)["valid"]
+
+
+def test_stress_chaos_liveness_is_unchanged_by_the_fix():
+    """the StressChaos identity is still the process, not just its presence"""
+    polls = [ic.chaos_sample(_chaos_obj(), t) for t in range(1005, 1700, 15)]
+    assert ic.chaos_liveness_verdict(polls, T0, T1)["valid"]
+    assert polls[0]["ids"] == [["ob/p/server", "2026-11-29T10:00:00Z", "9", None, None]]
+
+
+def test_a_malformed_instances_block_does_not_raise():
+    obj = _netchaos_obj(); obj["status"]["instances"] = ["not", "a", "mapping"]
+    p = ic.chaos_sample(obj, 1005.0)
+    assert p["ids"] == []
+
+
+def test_both_pollers_record_why_a_poll_failed():
+    """46 reasonless failures cost an hour of captures; the reason now has somewhere to go"""
+    s = (ROOT / "trackb/scripts/capture_incident.sh").read_text()
+    for sample in ("chaos-sample", "target-sample"):
+        line = next(l for l in s.splitlines() if f"incident_checks {sample}" in l)
+        assert '2>>"$RAW/poll-errors.log"' in line, line
+        assert "2>/dev/null" not in line.split("incident_checks")[1], line

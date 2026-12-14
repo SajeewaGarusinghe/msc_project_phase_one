@@ -179,19 +179,22 @@ _target_poll() {
   while [ "$(date +%s)" -le "$1" ]; do
     t=$(date +%s.%N)
     k -n ob get pods -l "app=$TARGET" -o json 2>/dev/null 8>&- \
-      | "$PY" -m provrca_bench.trackb.incident_checks target-sample --app "$TARGET" --time "$t" >> "$RAW/target-status.jsonl" 2>/dev/null \
+      | "$PY" -m provrca_bench.trackb.incident_checks target-sample --app "$TARGET" --time "$t" >> "$RAW/target-status.jsonl" 2>>"$RAW/poll-errors.log" \
       || echo "{\"t\": $t, \"error\": \"poll failed\"}" >> "$RAW/target-status.jsonl"
     sleep "$TARGET_POLL_S"
   done
 }
 
 # _chaos_poll KIND UNTIL (R7 / A10): the chaos object every CHAOS_POLL_S s -> chaos-liveness.jsonl
+# A failed poll is recorded as {"error": "poll failed"} and fails the capture closed; the reason it
+# failed goes to poll-errors.log, because 46 identical reasonless failures cost an hour of captures
+# on 14 Dec (increment 7 incident 05) before the cause could be named.
 _chaos_poll() {
   local t
   while [ "$(date +%s)" -le "$2" ] && _go_ok; do
     t=$(date +%s.%N)
     k -n ob get "$1" "$NAME" -o json 2>/dev/null 8>&- \
-      | "$PY" -m provrca_bench.trackb.incident_checks chaos-sample --time "$t" >> "$RAW/chaos-liveness.jsonl" 2>/dev/null \
+      | "$PY" -m provrca_bench.trackb.incident_checks chaos-sample --time "$t" >> "$RAW/chaos-liveness.jsonl" 2>>"$RAW/poll-errors.log" \
       || echo "{\"t\": $t, \"error\": \"poll failed\"}" >> "$RAW/chaos-liveness.jsonl"
     sleep "$CHAOS_POLL_S"
   done
